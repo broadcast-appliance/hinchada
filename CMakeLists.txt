@@ -158,6 +158,10 @@ include(CTest)
 if(BUILD_TESTING)
     add_executable(test_nucleo tests/test_nucleo.cpp)
     target_link_libraries(test_nucleo PRIVATE hinchada_nucleo)
+    if(UNIX AND NOT APPLE)
+        # La libc++ de Chromium está adentro de libwebrtc.a: el test también la necesita.
+        target_link_libraries(test_nucleo PRIVATE "${WRTC_LIB}" ${CMAKE_DL_LIBS} rt m)
+    endif()
     add_test(NAME test_nucleo COMMAND test_nucleo)
 endif()
 

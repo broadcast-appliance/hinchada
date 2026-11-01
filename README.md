@@ -85,6 +85,25 @@ El protocolo está escrito a mano (formato de cable de protobuf, `src/Protobuf.*
 mensajes, los campos que no se conocen se saltean solos (un servidor más nuevo no rompe nada)
 y así no hace falta vendorear protobuf ni protoc.
 
+## Probar contra el gateway de BroadcastAppliance
+
+Cada participante entra como un invitado de la página `/guest/` (canal `/ws` v1):
+`POST /api/join` con el PIN de la sala, `auth` con el token de un solo uso, `hello`,
+`publish`, oferta/respuesta/ICE por el canal, ping cada 15 s y vuelta con `resume`/`key` si
+se corta. Publica una sola codificación hasta 720p30 a 1,5 Mbps con Opus y recibe el retorno;
+obedece los pedidos de calidad del operador (`calidad-360p`/`720p`) y de la grilla
+(`calidad-grilla-*`) con la misma regla que la página (vale la menor).
+
+```sh
+export HINCHADA_PIN=…        # el PIN de la sala (o --credencial NOMBRE / --secreto-env VAR)
+./hinchada --servidor gateway --url https://IP_DE_LA_CAJA:PUERTO --inseguro \
+           --participantes 10 --durante 2m --vigilar ba-gateway
+```
+
+`--inseguro` hace falta si la caja usa su certificado propio. Ojo: el gateway limita los
+intentos de entrada por IP (`/api/join`), así que para muchos invitados conviene repartir
+entre varias máquinas.
+
 ## Perfiles
 
 Todo lo de la línea de comandos se puede poner en un JSON (`--perfil archivo.json`), con las
