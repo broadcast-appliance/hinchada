@@ -942,7 +942,8 @@ void EstadoStats::leer(const webrtc::RTCStatsReport& r, MuestraParticipante& m,
                        const std::function<std::string(const std::string&, const std::string&)>& pistaDeMid,
                        const std::function<std::string(const std::string&)>& pistaLocal,
                        const std::function<std::int64_t(const std::string&)>& decodificados,
-                       const std::function<std::string(const std::string&)>& publicadorDe) {
+                       const std::function<std::string(const std::string&)>& publicadorDe,
+                       const std::function<std::string(const std::string&)>& ridDeMid) {
     const double t = static_cast<double>(r.timestamp().us()) / 1e6;
     const double dt = tPrevio_ > 0 ? t - tPrevio_ : 0;
     tPrevio_ = t;
@@ -976,6 +977,7 @@ void EstadoStats::leer(const webrtc::RTCStatsReport& r, MuestraParticipante& m,
         StreamSalida s;
         s.tipo = o->kind.value_or("");
         s.rid = o->rid.value_or("");
+        if (s.rid.empty() && ridDeMid && o->mid) s.rid = ridDeMid(*o->mid);
         s.activo = o->active.value_or(true);
         std::string track;
         if (o->media_source_id)

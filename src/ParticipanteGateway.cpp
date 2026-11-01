@@ -7,12 +7,14 @@
 //   1. POST /api/join {room?, pin} → {ok, token, room} (un token de un solo uso).
 //   2. WebSocket a /ws; primer mensaje {"v":1,"type":"auth","token","room","name",
 //      "info","contact"} → {"type":"auth","ok":true}; después «hello» {id, key}.
-//   3. Con «publish» (o «admitted») arma la PeerConnection: cámara (hasta 720p30,
-//      UNA codificación, 1,5 Mbps) y micrófono Opus; recibe el retorno (audio y
-//      video que manda la sala). Oferta {"type":"offer","sdp"}, respuesta
-//      «answer», candidatos {"type":"ice","candidate":{…}}.
-//   4. Obedece «request»: calidad-360p/720p (el operador) y calidad-grilla-*
-//      (la sala), con la misma regla de la página: vale la menor de las dos.
+//   3. Con «publish» (o «admitted») arma la PeerConnection: micrófono Opus y la
+//      cámara en DOS capas (§7, comun/capas.js): la misma pista en dos
+//      transceptores, alta hasta 720p a 1,5 Mbps (sendrecv: recibe el retorno) y
+//      baja 180p a 15 cps y 150 kbps. Oferta {"type":"offer","sdp","capas":{alta,
+//      baja}}, respuesta «answer», candidatos {"type":"ice","candidate":{…}}.
+//   4. Obedece {"type":"capas",alta,baja} (prende y pausa cada capa) y «request»:
+//      calidad-360p/720p/max (el operador) y calidad-grilla-* (la sala), un tope
+//      sobre la alta: vale el menor de los dos.
 //   5. {"type":"ping"} cada 15 s; «media» con el estado de cámara y micrófono;
 //      «bye» al salir. Si se corta, vuelve con resume/key.
 // El PIN es el secreto: variable de entorno (HINCHADA_PIN o --secreto-env) o el
@@ -178,6 +180,12 @@ class ParticipanteGateway : public Participante {
             id_ = m.value("id", id_);
             clave_ = m.value("key", clave_);
             mandar({{"type", "media"}, {"mic", g_.audio}, {"cam", g_.video}, {"screen", false}, {"hand", false}});
+        } else if (t == "busy") {
+            // La sala no le da lugar para su video (los lugares de vista previa del lobby
+            // son pocos): queda en la sala sin medios hasta que haya.
+            fallo("la sala no tiene lugar para su video ahora (busy): espera en el lobby");
+        } else if (t == "lobby") {
+            depurar("en el lobby, posición " + std::to_string(m.value("position", 0)));
         } else if (t == "publish" || t == "admitted") {
             if (!pc_) armarPc();
         } else if (t == "answer") {
@@ -204,9 +212,15 @@ class ParticipanteGateway : public Participante {
         } else if (t == "request") {
             const std::string que = m.value("what", "");
             if (que.rfind("calidad-grilla-", 0) == 0) calidadGrilla_ = que.substr(15);
-            else if (que.rfind("calidad-", 0) == 0) calidadOperador_ = que.substr(8);
+            else if (que.rfind("calidad-", 0) == 0) calidadOperador_ = que.substr(8); // «max»: sin tope
             else return;
             ++dynacast_; // un pedido de calidad de la sala (como dynacast en LiveKit)
+            aplicarCalidad();
+        } else if (t == "capas") {
+            // La sala dice qué capa prender (canal web §7).
+            capas_.alta = m.value("alta", true);
+            capas_.baja = m.value("baja", true);
+            ++dynacast_;
             aplicarCalidad();
         } else if (t == "rejected" || t == "kicked" || t == "cortado") {
             etapa("caido");
@@ -233,22 +247,15 @@ class ParticipanteGateway : public Participante {
         std::string err;
         pc_ = crearPc(0, configuracionPc({}, false), err);
         if (!pc_) return fallo(err);
-        // Una sola codificación (sin simulcast), hasta 1,5 Mbps (la página no le pone tope:
-        // el 720p del operador es 1,5 Mbps).
-        webrtc::RtpEncodingParameters e;
-        e.max_bitrate_bps = 1500000;
-        e.max_framerate = g_.fps;
-        const Pistas p = crearPistas(pc_.get(), {e}, false);
-        video_ = p.video;
-        if (!p.video && !p.audio) {
-            pc_->AddTransceiver(cricket::MEDIA_TYPE_AUDIO, recvonly());
-            pc_->AddTransceiver(cricket::MEDIA_TYPE_VIDEO, recvonly());
-        } else {
-            // addTrack de la página: transceptores sendrecv (recibe el retorno por ahí).
-            for (const auto& t : pc_->GetTransceivers()) t->SetDirectionWithError(webrtc::RtpTransceiverDirection::kSendRecv);
-            if (!p.audio) pc_->AddTransceiver(cricket::MEDIA_TYPE_AUDIO, recvonly());
-            if (!p.video) pc_->AddTransceiver(cricket::MEDIA_TYPE_VIDEO, recvonly());
-        }
+        // La cámara en dos capas (canal web §7, comun/capas.js): la MISMA pista en dos
+        // transceptores, una encoding cada uno. Alta hasta 720p a 1,5 Mbps (sendrecv: por
+        // ahí baja el retorno) y baja a 180p, 15 cps, 150 kbps. Las dos prendidas al empezar.
+        const Pistas p = crearPistas(pc_.get(), {{encoding(nivelAlta(), capas_.alta)}, {encoding(kBaja, capas_.baja)}},
+                                     false, webrtc::RtpTransceiverDirection::kSendRecv);
+        alta_ = p.videos.size() > 0 ? p.videos[0] : nullptr;
+        baja_ = p.videos.size() > 1 ? p.videos[1] : nullptr;
+        if (!p.audio) pc_->AddTransceiver(cricket::MEDIA_TYPE_AUDIO, recvonly());
+        if (!alta_) pc_->AddTransceiver(cricket::MEDIA_TYPE_VIDEO, recvonly());
         std::weak_ptr<Participante> w = debil();
         const int gen = generacion_;
         ofertar(pc_.get(), [w, gen](std::string sdp, std::string err2) {
@@ -257,7 +264,10 @@ class ParticipanteGateway : public Participante {
                     auto& yo = static_cast<ParticipanteGateway&>(q);
                     if (yo.generacion_ != gen) return;
                     if (!err2.empty()) return yo.fallo(err2);
-                    yo.mandar({{"type", "offer"}, {"sdp", sdp}});
+                    json oferta = {{"type", "offer"}, {"sdp", sdp}};
+                    if (yo.alta_ && yo.baja_ && yo.alta_->mid() && yo.baja_->mid())
+                        oferta["capas"] = {{"alta", *yo.alta_->mid()}, {"baja", *yo.baja_->mid()}};
+                    yo.mandar(oferta);
                 });
         });
     }
@@ -268,30 +278,59 @@ class ParticipanteGateway : public Participante {
         return i;
     }
 
-    /// La menor entre la del operador y la de la grilla (como la página).
-    void aplicarCalidad() {
-        if (!video_) return;
+    struct Capas {
+        bool alta = true, baja = true;
+    };
+    static constexpr Nivel kAlta{720, 1500000, 0};
+    static constexpr Nivel kBaja{180, 150000, 15};
+
+    webrtc::RtpEncodingParameters encoding(const Nivel& n, bool activa) const {
+        webrtc::RtpEncodingParameters e;
+        e.active = activa;
+        e.max_bitrate_bps = n.bps;
+        e.scale_resolution_down_by = std::max(1.0, static_cast<double>(g_.alto) / n.alto);
+        e.max_framerate = n.fps ? n.fps : g_.fps;
+        return e;
+    }
+
+    /// El tope sobre la alta: el menor entre el del operador y el de la grilla (como la
+    /// página); nunca la agranda.
+    Nivel nivelAlta() const {
         const auto& n = niveles();
         const auto a = n.find(calidadOperador_), b = n.find(calidadGrilla_);
-        const Nivel* nivel = nullptr;
-        if (a != n.end() && b != n.end()) nivel = a->second.alto <= b->second.alto ? &a->second : &b->second;
-        else if (a != n.end()) nivel = &a->second;
-        else if (b != n.end()) nivel = &b->second;
-        auto params = video_->sender()->GetParameters();
+        const Nivel* tope = nullptr;
+        if (a != n.end() && b != n.end()) tope = a->second.alto <= b->second.alto ? &a->second : &b->second;
+        else if (a != n.end()) tope = &a->second;
+        else if (b != n.end()) tope = &b->second;
+        if (!tope || tope->alto >= kAlta.alto) return kAlta;
+        return {tope->alto, std::min(tope->bps, kAlta.bps), tope->fps};
+    }
+
+    void poner(webrtc::RtpTransceiverInterface* t, const Nivel& n, bool activa) {
+        if (!t) return;
+        auto params = t->sender()->GetParameters();
         if (params.encodings.empty()) return;
+        const auto q = encoding(n, activa);
         auto& e = params.encodings[0];
-        if (nivel) {
-            e.scale_resolution_down_by = std::max(1.0, static_cast<double>(g_.alto) / nivel->alto);
-            e.max_bitrate_bps = nivel->bps;
-            if (nivel->fps) e.max_framerate = nivel->fps;
-            else e.max_framerate = g_.fps;
-        } else {
-            e.scale_resolution_down_by = 1;
-            e.max_bitrate_bps = 1500000;
-            e.max_framerate = g_.fps;
-        }
-        video_->sender()->SetParameters(params);
-        depurar("calidad: operador " + calidadOperador_ + ", grilla " + calidadGrilla_);
+        e.active = q.active;
+        e.max_bitrate_bps = q.max_bitrate_bps;
+        e.scale_resolution_down_by = q.scale_resolution_down_by;
+        e.max_framerate = q.max_framerate;
+        t->sender()->SetParameters(params);
+    }
+
+    void aplicarCalidad() {
+        poner(alta_.get(), nivelAlta(), capas_.alta);
+        poner(baja_.get(), kBaja, capas_.baja);
+        depurar(std::string("capas: alta ") + (capas_.alta ? "sí" : "no") + ", baja " + (capas_.baja ? "sí" : "no") +
+                "; tope operador " + calidadOperador_ + ", grilla " + calidadGrilla_);
+    }
+
+    std::string ridDeMid(const std::string& mid) override {
+        // Para contar las capas como las de simulcast: la alta como «f», la baja como «q».
+        if (alta_ && alta_->mid() && *alta_->mid() == mid) return "f";
+        if (baja_ && baja_->mid() && *baja_->mid() == mid) return "q";
+        return {};
     }
 
     void programarPing(int gen) {
@@ -312,7 +351,7 @@ class ParticipanteGateway : public Participante {
             c_.red->cerrar(ws_);
             ws_ = 0;
         }
-        video_ = nullptr;
+        alta_ = baja_ = nullptr;
         if (pc_) pc_->Close();
         pc_ = nullptr;
     }
@@ -339,7 +378,8 @@ class ParticipanteGateway : public Participante {
 
     std::uint64_t ws_ = 0;
     rtc::scoped_refptr<webrtc::PeerConnectionInterface> pc_;
-    rtc::scoped_refptr<webrtc::RtpTransceiverInterface> video_;
+    rtc::scoped_refptr<webrtc::RtpTransceiverInterface> alta_, baja_;
+    Capas capas_;
     std::string token_, sala_, id_, clave_;
     std::string calidadOperador_, calidadGrilla_;
     bool remota_ = false;

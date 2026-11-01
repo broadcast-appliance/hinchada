@@ -72,11 +72,16 @@ class Participante : public std::enable_shared_from_this<Participante> {
                                                                 std::string& error);
     /// Publica las pistas propias del grupo (video y/o audio) en `pc`.
     struct Pistas {
-        rtc::scoped_refptr<webrtc::RtpTransceiverInterface> video, audio;
+        rtc::scoped_refptr<webrtc::RtpTransceiverInterface> video, audio; ///< video: el primero
+        std::vector<rtc::scoped_refptr<webrtc::RtpTransceiverInterface>> videos;
         std::string cidVideo, cidAudio;
     };
-    Pistas crearPistas(webrtc::PeerConnectionInterface* pc, const std::vector<webrtc::RtpEncodingParameters>& capas,
-                       bool red);
+    /// `videos`: un transceptor por elemento (con sus encodings), todos con la misma pista.
+    Pistas crearPistas(webrtc::PeerConnectionInterface* pc,
+                       const std::vector<std::vector<webrtc::RtpEncodingParameters>>& videos, bool red,
+                       webrtc::RtpTransceiverDirection dir = webrtc::RtpTransceiverDirection::kSendOnly);
+    /// El rid con que se cuenta una salida que no tiene (las capas del gateway van por mid).
+    virtual std::string ridDeMid(const std::string&) { return {}; }
     void soltarPistas();
     /// Engancha un sumidero (cuenta lo decodificado) a un video recibido.
     void engancharVideo(rtc::scoped_refptr<webrtc::RtpTransceiverInterface> t);

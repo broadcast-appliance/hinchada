@@ -140,32 +140,17 @@ rtc::scoped_refptr<webrtc::PeerConnectionInterface> Participante::crearPc(
 }
 
 Participante::Pistas Participante::crearPistas(webrtc::PeerConnectionInterface* pc,
-                                               const std::vector<webrtc::RtpEncodingParameters>& capas, bool red) {
+                                               const std::vector<std::vector<webrtc::RtpEncodingParameters>>& videos,
+                                               bool red, webrtc::RtpTransceiverDirection dir) {
     Pistas p;
     const std::string stream = a_.identidad;
-    if (g_.video) {
-        fuenteVideo_ = rtc::make_ref_counted<FuenteVideo>();
-        p.cidVideo = a_.identidad + "-camara";
-        auto pista = fab_.pcf()->CreateVideoTrack(fuenteVideo_, p.cidVideo);
-        webrtc::RtpTransceiverInit init;
-        init.direction = webrtc::RtpTransceiverDirection::kSendOnly;
-        init.stream_ids = {stream};
-        init.send_encodings = capas;
-        auto r = pc->AddTransceiver(pista, init);
-        if (r.ok()) {
-            p.video = r.MoveValue();
-            preferirCodec(fab_.pcf(), p.video.get(), cricket::MEDIA_TYPE_VIDEO, g_.codec);
-            c_.emisora->agregarVideo(g_.ancho, g_.alto, g_.fps, fuenteVideo_, c_.compartido);
-        } else {
-            fallo(std::string("no se pudo agregar el video: ") + r.error().message());
-        }
-    }
+    // El audio primero (como el SDK y la página del invitado).
     if (g_.audio) {
         fuenteAudio_ = rtc::make_ref_counted<FuenteAudio>();
         p.cidAudio = a_.identidad + "-microfono";
         auto pista = fab_.pcf()->CreateAudioTrack(p.cidAudio, fuenteAudio_.get());
         webrtc::RtpTransceiverInit init;
-        init.direction = webrtc::RtpTransceiverDirection::kSendOnly;
+        init.direction = dir;
         init.stream_ids = {stream};
         webrtc::RtpEncodingParameters e;
         e.max_bitrate_bps = 48000; // AudioPresets.music, el defecto del SDK
@@ -180,6 +165,30 @@ Participante::Pistas Participante::crearPistas(webrtc::PeerConnectionInterface* 
             c_.emisora->agregarAudio(fuenteAudio_);
         } else {
             fallo(std::string("no se pudo agregar el audio: ") + r.error().message());
+        }
+    }
+    if (g_.video && !videos.empty()) {
+        fuenteVideo_ = rtc::make_ref_counted<FuenteVideo>();
+        p.cidVideo = a_.identidad + "-camara";
+        auto pista = fab_.pcf()->CreateVideoTrack(fuenteVideo_, p.cidVideo);
+        // Uno o varios transceptores con la MISMA pista (las «capas» del gateway).
+        for (std::size_t i = 0; i < videos.size(); ++i) {
+            webrtc::RtpTransceiverInit init;
+            init.direction = i == 0 ? dir : webrtc::RtpTransceiverDirection::kSendOnly;
+            init.stream_ids = {stream};
+            init.send_encodings = videos[i];
+            auto r = pc->AddTransceiver(pista, init);
+            if (!r.ok()) {
+                fallo(std::string("no se pudo agregar el video: ") + r.error().message());
+                break;
+            }
+            auto t = r.MoveValue();
+            preferirCodec(fab_.pcf(), t.get(), cricket::MEDIA_TYPE_VIDEO, g_.codec);
+            p.videos.push_back(t);
+        }
+        if (!p.videos.empty()) {
+            p.video = p.videos.front();
+            c_.emisora->agregarVideo(g_.ancho, g_.alto, g_.fps, fuenteVideo_, c_.compartido);
         }
     }
     return p;
@@ -306,7 +315,8 @@ void Participante::medir(std::function<void(MuestraParticipante)> listo) {
                                          [yo](const std::string& sid) {
                                              const auto it2 = yo->publicadorDe_.find(sid);
                                              return it2 == yo->publicadorDe_.end() ? std::string() : it2->second;
-                                         });
+                                         },
+                                         [yo](const std::string& mid) { return yo->ridDeMid(mid); });
                                  }
                              }
                              if (--*faltan == 0) listo(*m);

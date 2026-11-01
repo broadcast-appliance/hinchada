@@ -435,7 +435,7 @@ class ParticipanteLiveKit : public Participante {
             e.scale_resolution_down_by = c.escala;
             encs.push_back(e);
         }
-        const Pistas p = crearPistas(pub_.get(), encs, true);
+        const Pistas p = crearPistas(pub_.get(), {encs}, true);
         video_ = p.video;
         audio_ = p.audio;
         if (p.video) {

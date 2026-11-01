@@ -165,7 +165,8 @@ class EstadoStats {
               const std::function<std::string(const std::string&, const std::string&)>& pistaDeMid,
               const std::function<std::string(const std::string&)>& pistaLocal,
               const std::function<std::int64_t(const std::string&)>& decodificados,
-              const std::function<std::string(const std::string&)>& publicadorDe);
+              const std::function<std::string(const std::string&)>& publicadorDe,
+              const std::function<std::string(const std::string&)>& ridDeMid = {});
 
    private:
     struct Previo {

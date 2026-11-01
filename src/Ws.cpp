@@ -551,6 +551,9 @@ struct RedWs::Impl {
 
     void hiloBucle() {
         std::map<std::uint64_t, std::unique_ptr<Conexion>> conexiones;
+        // Lo que se mandó antes de que la conexión terminara de abrirse (p. ej. el
+        // primer mensaje del canal web): sale apenas abre.
+        std::map<std::uint64_t, std::string> antesDeAbrir;
         std::vector<PollFd> fds;
         std::vector<Conexion*> deFd;
         while (true) {
@@ -563,12 +566,20 @@ struct RedWs::Impl {
             for (Orden& o : tanda) {
                 if (o.tipo == Orden::Tipo::Alta) {
                     Conexion* c = o.nueva.get();
+                    if (const auto ya = antesDeAbrir.find(o.id); ya != antesDeAbrir.end()) {
+                        c->salida += ya->second;
+                        antesDeAbrir.erase(ya);
+                    }
                     conexiones[o.id] = std::move(o.nueva);
                     procesar(*c); // lo que vino pegado a la cabecera (la primera respuesta)
                     continue;
                 }
                 const auto it = conexiones.find(o.id);
-                if (it == conexiones.end()) continue;
+                if (it == conexiones.end()) {
+                    if (o.tipo == Orden::Tipo::Enviar) antesDeAbrir[o.id] += o.datos;
+                    else antesDeAbrir.erase(o.id);
+                    continue;
+                }
                 if (o.tipo == Orden::Tipo::Enviar) {
                     it->second->salida += o.datos;
                 } else {
