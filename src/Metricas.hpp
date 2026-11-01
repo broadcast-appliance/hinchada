@@ -1,0 +1,164 @@
+// ============================================================================
+// src/Metricas.hpp — lo que se mide, por stream, por participante y en total
+//
+// Cada segundo cada participante da una Muestra (lo que pasó desde la anterior:
+// tasas y deltas, no acumulados) armada con las estadísticas de libwebrtc
+// (getStats: outbound-rtp, inbound-rtp, remote-inbound-rtp, candidate-pair) y
+// con lo que ven sus propios sumideros (cuadros decodificados de verdad, nivel
+// del audio recibido, cortes).
+//
+// Totales es lo que se suma entre participantes, trabajadores y máquinas: solo
+// sumas y conteos (los promedios se sacan al mostrar), así el coordinador suma
+// los Totales de cada trabajador sin ver cada stream.
+//
+// Sin libwebrtc: lo usan el coordinador y los tests.
+// ============================================================================
+#pragma once
+
+#include <nlohmann/json.hpp>
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace hinchada {
+
+struct StreamSalida {
+    std::string pista;    ///< sid de LiveKit (o cid mientras no hay)
+    std::string tipo;     ///< "video" | "audio"
+    std::string rid;      ///< «q», «h», «f» o vacío
+    bool activo = true;   ///< la capa está encendida (dynacast la apaga)
+    double kbps = 0;
+    double fps = 0;       ///< cuadros enviados por segundo
+    double fpsCodificados = 0;
+    int ancho = 0, alto = 0;
+    double rttMs = -1;    ///< de los informes RTCP del servidor
+    double perdidaPct = -1; ///< fraction_lost del servidor, en %
+    std::string limitacion; ///< quality_limitation_reason (cpu, bandwidth…)
+    std::uint32_t pli = 0, nack = 0; ///< en este intervalo
+};
+
+struct StreamEntrada {
+    std::string pista;    ///< sid
+    std::string de;       ///< identidad de quien publica (si se sabe)
+    std::string tipo;     ///< "video" | "audio"
+    double kbps = 0;
+    double fps = 0;              ///< cuadros recibidos (armados) por segundo
+    double fpsDecodificados = 0; ///< los que salieron del decodificador (por el sumidero)
+    int ancho = 0, alto = 0;
+    std::int64_t paquetes = 0, perdidos = 0; ///< en este intervalo
+    double jitterMs = -1;
+    std::uint32_t congelamientos = 0; ///< freeze_count en este intervalo
+    double nivelDb = -100;            ///< audio: RMS de lo decodificado
+    double ocultamientoPct = 0;       ///< audio: muestras inventadas por pérdida / total
+    bool cortado = false;             ///< audio: 200 ms o más sin nada, o video congelado
+    bool decodifica = true;           ///< si no, se recibe y se descarta (--decodificar)
+};
+
+struct MuestraParticipante {
+    std::string identidad, grupo;
+    std::string estado; ///< conectando, conectado, reconectando, caido, terminado
+    double subidaKbps = 0, bajadaKbps = 0; ///< por el transporte (todo lo de WebRTC)
+    double rttMs = -1;                     ///< del par de candidatos ICE
+    double bweSalidaKbps = -1;             ///< available_outgoing_bitrate
+    double senalRttMs = -1;                ///< ping/pong de la señalización
+    std::uint32_t dynacast = 0;            ///< pedidos de calidad del servidor (en el intervalo)
+    std::uint32_t reconexiones = 0;        ///< acumulado
+    double unionMs = -1;                   ///< cuánto tardó en conectar (la primera vez)
+    std::string error;                     ///< el último, legible
+    std::vector<StreamSalida> salidas;
+    std::vector<StreamEntrada> entradas;
+};
+
+/// Sumable. Ver el comentario de arriba.
+struct Totales {
+    std::int64_t objetivo = 0, conectados = 0, conectando = 0, caidos = 0, fallidos = 0, reconexiones = 0;
+    double subidaKbps = 0, bajadaKbps = 0;
+    double videoSubidaKbps = 0, audioSubidaKbps = 0, videoBajadaKbps = 0, audioBajadaKbps = 0;
+    std::int64_t videoSalidas = 0, videoSalidasActivas = 0, audioSalidas = 0;
+    std::array<std::int64_t, 3> capas{0, 0, 0};        ///< capas activas q/h/f
+    std::array<std::int64_t, 3> capasTotal{0, 0, 0};   ///< capas publicadas q/h/f
+    std::array<double, 3> capasKbps{0, 0, 0};
+    std::int64_t videoEntradas = 0, audioEntradas = 0, entradasCortadas = 0;
+    double fpsEnviados = 0, fpsRecibidos = 0, fpsDecodificados = 0;
+    std::int64_t paquetesRecibidos = 0, paquetesPerdidos = 0;
+    double rttSuma = 0;
+    std::int64_t rttN = 0;
+    double rttMax = 0;
+    double jitterSuma = 0;
+    std::int64_t jitterN = 0;
+    std::int64_t congelamientos = 0;
+    double nivelSuma = 0;
+    std::int64_t nivelN = 0;
+    double ocultamientoSuma = 0; ///< % por stream de audio (se promedia)
+    std::int64_t dynacast = 0;
+    std::int64_t limitadosCpu = 0, limitadosRed = 0;
+    double senalEntradaKbps = 0, senalSalidaKbps = 0;
+    double unionMsSuma = 0;
+    std::int64_t unionN = 0;
+
+    void sumar(const MuestraParticipante& m);
+    void sumar(const Totales& o);
+    double rttMedio() const { return rttN > 0 ? rttSuma / static_cast<double>(rttN) : -1; }
+    double jitterMedio() const { return jitterN > 0 ? jitterSuma / static_cast<double>(jitterN) : -1; }
+    double perdidaPct() const {
+        const auto t = paquetesRecibidos + paquetesPerdidos;
+        return t > 0 ? 100.0 * static_cast<double>(paquetesPerdidos) / static_cast<double>(t) : 0;
+    }
+    double nivelMedio() const { return nivelN > 0 ? nivelSuma / static_cast<double>(nivelN) : -100; }
+    double ocultamientoMedio() const { return audioEntradas > 0 ? ocultamientoSuma / static_cast<double>(audioEntradas) : 0; }
+};
+
+/// Lo de la máquina (Sistema.hpp) y de los procesos vigilados.
+struct ProcesoVigilado {
+    std::string nombre;
+    std::uint32_t pid = 0;
+    double cpuPct = -1;   ///< % de toda la máquina
+    double nucleos = -1;  ///< 1 = un núcleo entero
+    double rssMb = -1;
+};
+
+struct Interfaz {
+    std::string nombre;
+    double entradaMbps = 0, salidaMbps = 0;
+};
+
+struct MuestraSistema {
+    std::string maquina; ///< nombre del host
+    std::string rol;     ///< probador, sonda
+    int nucleos = 0;
+    double cpuPct = -1;       ///< toda la máquina
+    double ramUsadaMb = -1, ramTotalMb = -1;
+    double redEntradaMbps = -1, redSalidaMbps = -1;
+    std::vector<Interfaz> interfaces;
+    std::vector<ProcesoVigilado> procesos; ///< el propio primero («probador»)
+    double cpuLibrePct() const { return cpuPct >= 0 ? 100.0 - cpuPct : -1; }
+};
+
+/// Lo que manda cada trabajador por segundo (y lo que arma el que corre solo).
+struct MuestraTrabajador {
+    std::string trabajador;
+    std::int64_t t = 0; ///< ms desde 1970
+    Totales totales;
+    MuestraSistema sistema;
+    std::vector<MuestraParticipante> participantes; ///< con streams si «detalle»
+};
+
+nlohmann::json aJson(const StreamSalida& s);
+nlohmann::json aJson(const StreamEntrada& s);
+nlohmann::json aJson(const MuestraParticipante& m, bool streams);
+nlohmann::json aJson(const Totales& t);
+nlohmann::json aJson(const MuestraSistema& s);
+nlohmann::json aJson(const MuestraTrabajador& m, bool streams);
+
+Totales totalesDeJson(const nlohmann::json& j);
+MuestraSistema sistemaDeJson(const nlohmann::json& j);
+MuestraParticipante participanteDeJson(const nlohmann::json& j);
+StreamSalida salidaDeJson(const nlohmann::json& j);
+StreamEntrada entradaDeJson(const nlohmann::json& j);
+
+/// Percentil `p` (0..100) de valores no negativos (los negativos no cuentan). −1 si no hay.
+double percentil(std::vector<double> v, double p);
+
+} // namespace hinchada

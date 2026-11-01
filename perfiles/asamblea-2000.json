@@ -1,0 +1,12 @@
+{
+  "//": "Una asamblea grande: 20 oradores con cámara, 80 con micrófono y 1900 que miran a los oradores. Para varias máquinas (coordinar/trabajar) y modo compartido.",
+  "modo": "compartido",
+  "decodificar": "10",
+  "durante": "10m",
+  "entrada-cada": "50ms",
+  "grupos": [
+    {"nombre": "oradores", "cantidad": 20, "video": "720p", "audio": true, "suscribir": "ninguno"},
+    {"nombre": "microfonos", "cantidad": 80, "video": "no", "audio": true, "suscribir": "20", "vista": "320x180"},
+    {"nombre": "publico", "cantidad": 1900, "video": "no", "audio": false, "suscribir": "20", "vista": "320x180"}
+  ]
+}

@@ -1,0 +1,1043 @@
+// ============================================================================
+// src/Rtc.cpp — ver Rtc.hpp
+// ============================================================================
+#include "Rtc.hpp"
+
+#include "api/audio_codecs/audio_encoder.h"
+#include "api/audio_codecs/audio_encoder_factory.h"
+#include "api/audio_codecs/builtin_audio_decoder_factory.h"
+#include "api/audio_codecs/builtin_audio_encoder_factory.h"
+#include "api/create_peerconnection_factory.h"
+#include "api/make_ref_counted.h"
+#include "api/stats/rtcstats_objects.h"
+#include "api/units/time_delta.h"
+#include "api/video/i420_buffer.h"
+#include "api/video/video_bitrate_allocation.h"
+#include "api/video_codecs/video_decoder.h"
+#include "api/video_codecs/video_decoder_factory.h"
+#include "api/video_codecs/video_encoder.h"
+#include "api/video_codecs/video_encoder_factory.h"
+#include "media/engine/simulcast_encoder_adapter.h"
+#include "modules/audio_device/include/audio_device.h"
+#include "modules/audio_device/include/audio_device_default.h"
+#include "modules/video_coding/include/video_codec_interface.h"
+#include "modules/video_coding/include/video_error_codes.h"
+#include "modules/video_coding/utility/simulcast_rate_allocator.h"
+#include "rtc_base/logging.h"
+#include "rtc_base/ssl_adapter.h"
+#include "rtc_base/time_utils.h"
+
+#if defined(__APPLE__)
+#include "CodecsMac.hpp"
+#else
+#include "api/video_codecs/video_decoder_factory_template.h"
+#include "api/video_codecs/video_decoder_factory_template_dav1d_adapter.h"
+#include "api/video_codecs/video_decoder_factory_template_libvpx_vp8_adapter.h"
+#include "api/video_codecs/video_decoder_factory_template_libvpx_vp9_adapter.h"
+#include "api/video_codecs/video_encoder_factory_template.h"
+#include "api/video_codecs/video_encoder_factory_template_libaom_av1_adapter.h"
+#include "api/video_codecs/video_encoder_factory_template_libvpx_vp8_adapter.h"
+#include "api/video_codecs/video_encoder_factory_template_libvpx_vp9_adapter.h"
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <deque>
+
+namespace hinchada {
+namespace {
+
+using Reloj = std::chrono::steady_clock;
+
+std::unique_ptr<webrtc::VideoEncoderFactory> codificadoresDelSistema() {
+#if defined(__APPLE__)
+    return codificadoresMac();
+#else
+    return std::make_unique<webrtc::VideoEncoderFactoryTemplate<
+        webrtc::LibvpxVp8EncoderTemplateAdapter, webrtc::LibvpxVp9EncoderTemplateAdapter,
+        webrtc::LibaomAv1EncoderTemplateAdapter>>();
+#endif
+}
+
+std::unique_ptr<webrtc::VideoDecoderFactory> decodificadoresDelSistema() {
+#if defined(__APPLE__)
+    return decodificadoresMac();
+#else
+    return std::make_unique<webrtc::VideoDecoderFactoryTemplate<
+        webrtc::LibvpxVp8DecoderTemplateAdapter, webrtc::LibvpxVp9DecoderTemplateAdapter,
+        webrtc::Dav1dDecoderTemplateAdapter>>();
+#endif
+}
+
+// --- Audio sin dispositivo ---------------------------------------------------------
+
+/// Módulo de audio que no captura ni reproduce: tira de la reproducción cada 10 ms
+/// (así libwebrtc decodifica el audio recibido) y tira lo que sale. Nada suena.
+class AdmMudo : public webrtc::webrtc_impl::AudioDeviceModuleDefault<webrtc::AudioDeviceModule> {
+   public:
+    explicit AdmMudo(bool decodificar) : decodificar_(decodificar) {}
+    ~AdmMudo() override { StopPlayout(); }
+    int32_t RegisterAudioCallback(webrtc::AudioTransport* t) override {
+        std::lock_guard<std::mutex> l(m_);
+        transporte_ = t;
+        return 0;
+    }
+    int32_t PlayoutIsAvailable(bool* a) override {
+        *a = true;
+        return 0;
+    }
+    int32_t RecordingIsAvailable(bool* a) override {
+        *a = false;
+        return 0;
+    }
+    int32_t StartPlayout() override {
+        if (!decodificar_ || sonando_.exchange(true)) return 0;
+        hilo_ = std::thread([this] { bucle(); });
+        return 0;
+    }
+    int32_t StopPlayout() override {
+        if (!sonando_.exchange(false)) return 0;
+        if (hilo_.joinable()) hilo_.join();
+        return 0;
+    }
+    bool Playing() const override { return sonando_.load(); }
+
+   private:
+    void bucle() {
+        constexpr int kCuadros = 480; // 10 ms a 48 kHz
+        std::vector<int16_t> buf(kCuadros * 2);
+        auto proximo = Reloj::now();
+        while (sonando_.load()) {
+            proximo += std::chrono::milliseconds(10);
+            {
+                std::lock_guard<std::mutex> l(m_);
+                if (transporte_) {
+                    size_t n = 0;
+                    int64_t transcurrido = 0, ntp = 0;
+                    transporte_->NeedMorePlayData(kCuadros, sizeof(int16_t) * 2, 2, 48000, buf.data(), n, &transcurrido, &ntp);
+                }
+            }
+            std::this_thread::sleep_until(proximo);
+        }
+    }
+    bool decodificar_;
+    std::mutex m_;
+    webrtc::AudioTransport* transporte_ = nullptr;
+    std::atomic<bool> sonando_{false};
+    std::thread hilo_;
+};
+
+// --- Codificadores y decodificadores --------------------------------------------------
+
+/// Modo real: los del sistema dentro del adaptador de simulcast (como Chrome: si
+/// el codificador sabe hacer simulcast solo, lo usa; si no, uno por capa).
+class FabricaReal : public webrtc::VideoEncoderFactory {
+   public:
+    FabricaReal() : interna_(codificadoresDelSistema()) {}
+    std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override { return interna_->GetSupportedFormats(); }
+    std::unique_ptr<webrtc::VideoEncoder> CreateVideoEncoder(const webrtc::SdpVideoFormat& f) override {
+        return std::make_unique<webrtc::SimulcastEncoderAdapter>(interna_.get(), f);
+    }
+
+   private:
+    std::unique_ptr<webrtc::VideoEncoderFactory> interna_;
+};
+
+std::atomic<std::uint64_t> g_descartados{0};
+
+/// Recibe y descarta (sin decodificar): para no gastar CPU en todo lo recibido.
+class DecodificadorNulo : public webrtc::VideoDecoder {
+   public:
+    bool Configure(const Settings&) override { return true; }
+    int32_t Decode(const webrtc::EncodedImage&, int64_t) override {
+        g_descartados.fetch_add(1, std::memory_order_relaxed);
+        return WEBRTC_VIDEO_CODEC_OK;
+    }
+    int32_t RegisterDecodeCompleteCallback(webrtc::DecodedImageCallback*) override { return 0; }
+    int32_t Release() override { return 0; }
+};
+
+class FabricaDecodificadores : public webrtc::VideoDecoderFactory {
+   public:
+    explicit FabricaDecodificadores(double pct) : pct_(pct), interna_(decodificadoresDelSistema()) {}
+    std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override { return interna_->GetSupportedFormats(); }
+    std::unique_ptr<webrtc::VideoDecoder> CreateVideoDecoder(const webrtc::SdpVideoFormat& f) override {
+        // Reparto parejo: de cada 100 creados, `pct` son reales.
+        const auto n = creados_.fetch_add(1);
+        const bool real = pct_ >= 100 || std::floor((n + 1) * pct_ / 100.0) > std::floor(n * pct_ / 100.0);
+        if (real) return interna_->CreateVideoDecoder(f);
+        return std::make_unique<DecodificadorNulo>();
+    }
+
+   private:
+    double pct_;
+    std::unique_ptr<webrtc::VideoDecoderFactory> interna_;
+    std::atomic<std::uint64_t> creados_{0};
+};
+
+} // namespace
+
+// ============================================================================
+// Fuentes y Emisora
+// ============================================================================
+
+void FuenteAudio::entregar(const std::int16_t* pcm, std::size_t muestras) {
+    std::lock_guard<std::mutex> l(mu_);
+    for (auto* s : sumideros_) s->OnData(pcm, 16, GeneradorAudio::kTasa, 1, muestras);
+}
+
+void FuenteAudio::AddSink(webrtc::AudioTrackSinkInterface* s) {
+    std::lock_guard<std::mutex> l(mu_);
+    if (std::find(sumideros_.begin(), sumideros_.end(), s) == sumideros_.end()) sumideros_.push_back(s);
+}
+
+void FuenteAudio::RemoveSink(webrtc::AudioTrackSinkInterface* s) {
+    std::lock_guard<std::mutex> l(mu_);
+    sumideros_.erase(std::remove(sumideros_.begin(), sumideros_.end(), s), sumideros_.end());
+}
+
+struct Emisora::Canal {
+    int ancho = 0, alto = 0, fps = 30;
+    std::unique_ptr<GeneradorVideo> gen;
+    std::mutex mu;
+    std::vector<std::pair<rtc::scoped_refptr<FuenteVideo>, bool>> fuentes;
+    std::thread hilo;
+};
+
+Emisora::Emisora(std::string y4m, std::string wav) : y4m_(std::move(y4m)) {
+    audio_ = std::make_unique<GeneradorAudio>(std::move(wav));
+    audio_->ok(&error_);
+    if (error_.empty() && !y4m_.empty()) {
+        GeneradorVideo prueba(0, 0, y4m_);
+        prueba.ok(&error_);
+    }
+    hiloAudio_ = std::thread([this] {
+        std::vector<std::int16_t> pcm(GeneradorAudio::kMuestras10ms);
+        auto proximo = Reloj::now();
+        while (!parar_) {
+            proximo += std::chrono::milliseconds(10);
+            audio_->siguiente(pcm.data());
+            std::vector<rtc::scoped_refptr<FuenteAudio>> fs;
+            {
+                std::lock_guard<std::mutex> l(mu_);
+                fs = audios_;
+            }
+            for (auto& f : fs) f->entregar(pcm.data(), pcm.size());
+            std::this_thread::sleep_until(proximo);
+        }
+    });
+}
+
+Emisora::~Emisora() { parar(); }
+
+void Emisora::parar() {
+    if (parar_.exchange(true)) return;
+    if (hiloAudio_.joinable()) hiloAudio_.join();
+    std::lock_guard<std::mutex> l(mu_);
+    for (auto& c : canales_)
+        if (c->hilo.joinable()) c->hilo.join();
+}
+
+bool Emisora::ok(std::string& error) const {
+    error = error_;
+    return error_.empty();
+}
+
+Emisora::Canal& Emisora::canal(int ancho, int alto, int fps) {
+    std::lock_guard<std::mutex> l(mu_);
+    for (auto& c : canales_)
+        if (c->ancho == ancho && c->alto == alto && c->fps == fps) return *c;
+    auto c = std::make_unique<Canal>();
+    c->ancho = ancho;
+    c->alto = alto;
+    c->fps = std::max(1, fps);
+    c->gen = std::make_unique<GeneradorVideo>(ancho, alto, y4m_);
+    Canal* cp = c.get();
+    c->hilo = std::thread([this, cp] {
+        CuadroI420 cuadro;
+        std::int64_t n = 0;
+        const auto periodo = std::chrono::microseconds(1000000 / cp->fps);
+        const int cadaPulso = std::max(1, cp->fps / 5); // 5 por segundo
+        auto proximo = Reloj::now();
+        while (!parar_) {
+            proximo += periodo;
+            std::vector<std::pair<rtc::scoped_refptr<FuenteVideo>, bool>> fs;
+            {
+                std::lock_guard<std::mutex> l(cp->mu);
+                fs = cp->fuentes;
+            }
+            std::function<void(int, int, int, const webrtc::VideoFrame&)> oyente;
+            {
+                std::lock_guard<std::mutex> l(mu_);
+                oyente = oyente_;
+            }
+            if (!fs.empty() || oyente) {
+                cp->gen->cuadro(n, cuadro);
+                auto buf = webrtc::I420Buffer::Copy(cuadro.ancho, cuadro.alto, cuadro.y.data(), cuadro.ancho,
+                                                    cuadro.u.data(), cuadro.ancho / 2, cuadro.v.data(), cuadro.ancho / 2);
+                const webrtc::VideoFrame f = webrtc::VideoFrame::Builder()
+                                                 .set_video_frame_buffer(buf)
+                                                 .set_timestamp_us(rtc::TimeMicros())
+                                                 .set_rotation(webrtc::kVideoRotation_0)
+                                                 .build();
+                for (auto& [fuente, pulso] : fs)
+                    if (!pulso || n % cadaPulso == 0) fuente->entregar(f);
+                if (oyente) oyente(cp->ancho, cp->alto, cp->fps, f);
+            }
+            ++n;
+            std::this_thread::sleep_until(proximo);
+            if (Reloj::now() > proximo + periodo * 5) proximo = Reloj::now(); // atrasado: no correr para alcanzar
+        }
+    });
+    canales_.push_back(std::move(c));
+    return *canales_.back();
+}
+
+void Emisora::agregarVideo(int ancho, int alto, int fps, rtc::scoped_refptr<FuenteVideo> f, bool pulso) {
+    Canal& c = canal(ancho, alto, fps);
+    std::lock_guard<std::mutex> l(c.mu);
+    c.fuentes.emplace_back(std::move(f), pulso);
+}
+
+void Emisora::quitarVideo(FuenteVideo* f) {
+    std::lock_guard<std::mutex> l(mu_);
+    for (auto& c : canales_) {
+        std::lock_guard<std::mutex> lc(c->mu);
+        c->fuentes.erase(std::remove_if(c->fuentes.begin(), c->fuentes.end(), [f](const auto& p) { return p.first.get() == f; }),
+                         c->fuentes.end());
+    }
+}
+
+void Emisora::agregarAudio(rtc::scoped_refptr<FuenteAudio> f) {
+    std::lock_guard<std::mutex> l(mu_);
+    audios_.push_back(std::move(f));
+}
+
+void Emisora::quitarAudio(FuenteAudio* f) {
+    std::lock_guard<std::mutex> l(mu_);
+    audios_.erase(std::remove_if(audios_.begin(), audios_.end(), [f](const auto& p) { return p.get() == f; }), audios_.end());
+}
+
+void Emisora::escuchar(std::function<void(int, int, int, const webrtc::VideoFrame&)> f) {
+    std::lock_guard<std::mutex> l(mu_);
+    oyente_ = std::move(f);
+}
+
+// ============================================================================
+// Central (modo compartido)
+//
+// Video: cada participante tiene un «codificador» Proxy que no codifica: se anota
+// en la Central por cada capa (tamaño, fps, bitrate) y la Central tiene UN
+// codificador real por capa distinta, alimentado por la Emisora. Lo que sale se
+// reparte a todos los Proxy anotados (con su índice de simulcast), en varios
+// hilos repartidores (el empaquetado RTP de cada uno corre en el hilo que entrega).
+// La pila de cada participante sigue entera (paquetes, retransmisiones, control de
+// congestión, dynacast: una capa que el servidor no pide queda sin bitrate y el
+// Proxy deja de entregar). A la fuente de cada uno le llegan 5 cuadros por segundo:
+// solo para que libwebrtc configure el codificador y pase los pedidos de keyframe.
+//
+// Audio: lo mismo con Opus: una codificación por formato cada 20 ms, el mismo
+// paquete para todos.
+// ============================================================================
+
+struct Salida {
+    std::mutex mu;
+    webrtc::EncodedImageCallback* cb = nullptr;
+    int indice = -1; ///< de simulcast (-1: sin simulcast)
+    bool activa = true;
+    int repartidor = 0;
+};
+
+struct Central::Impl : std::enable_shared_from_this<Central::Impl> {
+    Emisora& emisora;
+    explicit Impl(Emisora& e) : emisora(e) {}
+
+    // Repartidores: hilos con una cola de entregas.
+    struct Repartidor {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::function<void()>> cola;
+        std::thread hilo;
+    };
+    std::vector<std::unique_ptr<Repartidor>> repartidores;
+    std::atomic<bool> parar{false};
+    std::atomic<int> proximoRep{0};
+
+    void arrancarRepartidores() {
+        const int n = std::max(2, static_cast<int>(std::thread::hardware_concurrency()) / 2);
+        for (int i = 0; i < n; ++i) {
+            auto r = std::make_unique<Repartidor>();
+            Repartidor* rp = r.get();
+            r->hilo = std::thread([this, rp] {
+                while (true) {
+                    std::function<void()> f;
+                    {
+                        std::unique_lock<std::mutex> l(rp->mu);
+                        rp->cv.wait(l, [&] { return parar || !rp->cola.empty(); });
+                        if (parar && rp->cola.empty()) return;
+                        f = std::move(rp->cola.front());
+                        rp->cola.pop_front();
+                    }
+                    f();
+                }
+            });
+            repartidores.push_back(std::move(r));
+        }
+    }
+
+    struct Codificacion {
+        std::string clave;
+        webrtc::VideoCodecType tipo = webrtc::kVideoCodecVP8;
+        webrtc::SdpVideoFormat formato{"VP8"};
+        int fuenteAncho = 0, fuenteAlto = 0, fuenteFps = 30;
+        int ancho = 0, alto = 0, fps = 30, bps = 0;
+        std::unique_ptr<webrtc::VideoEncoder> enc;
+        std::mutex mu;
+        std::condition_variable cv;
+        webrtc::VideoFrame pendiente{webrtc::VideoFrame::Builder().set_video_frame_buffer(webrtc::I420Buffer::Create(2, 2)).build()};
+        bool hayPendiente = false;
+        std::int64_t entrados = 0, codificados = 0;
+        std::atomic<bool> pideClave{true};
+        std::int64_t ultimaClaveMs = 0;
+        std::vector<std::weak_ptr<Salida>> salidas;
+        std::thread hilo;
+        Impl* central = nullptr;
+
+        struct Cb : webrtc::EncodedImageCallback {
+            Codificacion* c = nullptr;
+            Result OnEncodedImage(const webrtc::EncodedImage& img, const webrtc::CodecSpecificInfo* info) override {
+                c->repartir(img, info);
+                return Result(Result::OK);
+            }
+        } cb;
+
+        void repartir(const webrtc::EncodedImage& img, const webrtc::CodecSpecificInfo* info) {
+            std::vector<std::shared_ptr<Salida>> vivas;
+            {
+                std::lock_guard<std::mutex> l(mu);
+                salidas.erase(std::remove_if(salidas.begin(), salidas.end(), [](const auto& w) { return w.expired(); }),
+                              salidas.end());
+                for (auto& w : salidas)
+                    if (auto s = w.lock()) vivas.push_back(std::move(s));
+            }
+            if (vivas.empty()) return;
+            auto imagen = std::make_shared<webrtc::EncodedImage>(img);
+            auto inf = std::make_shared<webrtc::CodecSpecificInfo>(info ? *info : webrtc::CodecSpecificInfo{});
+            // Por repartidor, una tarea con sus salidas.
+            std::vector<std::vector<std::shared_ptr<Salida>>> porRep(central->repartidores.size());
+            for (auto& s : vivas) porRep[static_cast<std::size_t>(s->repartidor) % porRep.size()].push_back(std::move(s));
+            for (std::size_t i = 0; i < porRep.size(); ++i) {
+                if (porRep[i].empty()) continue;
+                auto lista = std::make_shared<std::vector<std::shared_ptr<Salida>>>(std::move(porRep[i]));
+                Repartidor& r = *central->repartidores[i];
+                {
+                    std::lock_guard<std::mutex> l(r.mu);
+                    r.cola.emplace_back([imagen, inf, lista] {
+                        for (auto& s : *lista) {
+                            std::lock_guard<std::mutex> ls(s->mu);
+                            if (!s->cb || !s->activa) continue;
+                            webrtc::EncodedImage copia = *imagen;
+                            copia.capture_time_ms_ = rtc::TimeMillis();
+                            if (s->indice >= 0) copia.SetSimulcastIndex(s->indice);
+                            s->cb->OnEncodedImage(copia, inf.get());
+                        }
+                    });
+                }
+                r.cv.notify_one();
+            }
+        }
+
+        bool iniciar(webrtc::VideoEncoderFactory& f) {
+            enc = f.CreateVideoEncoder(formato);
+            if (!enc) return false;
+            webrtc::VideoCodec c;
+            c.codecType = tipo;
+            c.width = static_cast<uint16_t>(ancho);
+            c.height = static_cast<uint16_t>(alto);
+            c.maxFramerate = static_cast<uint32_t>(fps);
+            c.startBitrate = c.maxBitrate = static_cast<unsigned>(bps / 1000);
+            c.minBitrate = 30;
+            c.qpMax = 56;
+            c.numberOfSimulcastStreams = 1;
+            c.simulcastStream[0].width = c.width;
+            c.simulcastStream[0].height = c.height;
+            c.simulcastStream[0].maxFramerate = static_cast<float>(fps);
+            c.simulcastStream[0].maxBitrate = c.simulcastStream[0].targetBitrate = c.maxBitrate;
+            c.simulcastStream[0].minBitrate = 30;
+            c.simulcastStream[0].qpMax = 56;
+            c.simulcastStream[0].active = true;
+            c.mode = webrtc::VideoCodecMode::kRealtimeVideo;
+            if (tipo == webrtc::kVideoCodecVP8) {
+                *c.VP8() = webrtc::VideoEncoder::GetDefaultVp8Settings();
+                // Como el modo real de libwebrtc con simulcast de VP8: tres capas temporales.
+                c.VP8()->numberOfTemporalLayers = 3;
+                c.simulcastStream[0].numberOfTemporalLayers = 3;
+                c.SetScalabilityMode(webrtc::ScalabilityMode::kL1T3);
+            } else if (tipo == webrtc::kVideoCodecH264) {
+                c.H264()->numberOfTemporalLayers = 1;
+                c.simulcastStream[0].numberOfTemporalLayers = 1;
+            }
+            const webrtc::VideoEncoder::Settings s(webrtc::VideoEncoder::Capabilities(false), 1, 1200);
+            if (enc->InitEncode(&c, s) != WEBRTC_VIDEO_CODEC_OK) return false;
+            cb.c = this;
+            enc->RegisterEncodeCompleteCallback(&cb);
+            webrtc::SimulcastRateAllocator asignador(c);
+            const auto alloc = asignador.Allocate(webrtc::VideoBitrateAllocationParameters(static_cast<uint32_t>(bps),
+                                                                                            static_cast<double>(fps)));
+            enc->SetRates(webrtc::VideoEncoder::RateControlParameters(alloc, static_cast<double>(fps)));
+            hilo = std::thread([this] { bucle(); });
+            return true;
+        }
+
+        /// Un cuadro de la Emisora (a tamaño de la fuente). Se saltean los que
+        /// sobran para el fps de la capa.
+        void cuadro(const webrtc::VideoFrame& f) {
+            ++entrados;
+            if (fps < fuenteFps && (entrados * fps / fuenteFps) == ((entrados - 1) * fps / fuenteFps)) return;
+            std::lock_guard<std::mutex> l(mu);
+            pendiente = f;
+            hayPendiente = true;
+            cv.notify_one();
+        }
+
+        void bucle() {
+            while (true) {
+                webrtc::VideoFrame f = pendiente;
+                {
+                    std::unique_lock<std::mutex> l(mu);
+                    cv.wait(l, [&] { return central->parar || hayPendiente; });
+                    if (central->parar) return;
+                    f = pendiente;
+                    hayPendiente = false;
+                }
+                auto buf = f.video_frame_buffer();
+                if (buf->width() != ancho || buf->height() != alto) buf = buf->Scale(ancho, alto);
+                const webrtc::VideoFrame escalado = webrtc::VideoFrame::Builder()
+                                                        .set_video_frame_buffer(buf)
+                                                        .set_timestamp_us(f.timestamp_us())
+                                                        .set_timestamp_rtp(static_cast<uint32_t>(f.timestamp_us() * 90 / 1000))
+                                                        .build();
+                std::vector<webrtc::VideoFrameType> tipos = {pideClave.exchange(false) ? webrtc::VideoFrameType::kVideoFrameKey
+                                                                                   : webrtc::VideoFrameType::kVideoFrameDelta};
+                enc->Encode(escalado, &tipos);
+                ++codificados;
+            }
+        }
+
+        void pedirClave() {
+            const std::int64_t ahora = rtc::TimeMillis();
+            std::lock_guard<std::mutex> l(mu);
+            if (ahora - ultimaClaveMs < 300) return; // muchos pedidos juntos: un solo keyframe
+            ultimaClaveMs = ahora;
+            pideClave = true;
+        }
+    };
+
+    std::mutex mu;
+    std::map<std::string, std::shared_ptr<Codificacion>> codificaciones;
+    std::unique_ptr<webrtc::VideoEncoderFactory> reales = codificadoresDelSistema();
+
+    std::shared_ptr<Codificacion> codificacion(webrtc::VideoCodecType tipo, const webrtc::SdpVideoFormat& formato, int fAncho,
+                                               int fAlto, int fFps, int ancho, int alto, int fps, int bps) {
+        const std::string clave = formato.ToString() + "|" + std::to_string(fAncho) + "x" + std::to_string(fAlto) + "@" +
+                                  std::to_string(fFps) + ">" + std::to_string(ancho) + "x" + std::to_string(alto) + "@" +
+                                  std::to_string(fps) + "/" + std::to_string(bps);
+        std::lock_guard<std::mutex> l(mu);
+        auto& c = codificaciones[clave];
+        if (!c) {
+            c = std::make_shared<Codificacion>();
+            c->clave = clave;
+            c->tipo = tipo;
+            c->formato = formato;
+            c->fuenteAncho = fAncho;
+            c->fuenteAlto = fAlto;
+            c->fuenteFps = fFps;
+            c->ancho = ancho;
+            c->alto = alto;
+            c->fps = fps;
+            c->bps = bps;
+            c->central = this;
+            if (!c->iniciar(*reales)) {
+                codificaciones.erase(clave);
+                return nullptr;
+            }
+        }
+        return c;
+    }
+
+    void cuadro(int ancho, int alto, int fps, const webrtc::VideoFrame& f) {
+        std::vector<std::shared_ptr<Codificacion>> cs;
+        {
+            std::lock_guard<std::mutex> l(mu);
+            for (auto& [k, c] : codificaciones)
+                if (c->fuenteAncho == ancho && c->fuenteAlto == alto && c->fuenteFps == fps) cs.push_back(c);
+        }
+        for (auto& c : cs) c->cuadro(f);
+    }
+
+    // --- Audio -----------------------------------------------------------------------
+    struct Audio {
+        std::mutex mu;
+        std::unique_ptr<webrtc::AudioEncoder> enc;
+        GeneradorAudio gen;
+        std::int64_t ultimoBloque = -1;
+        rtc::Buffer paquete;
+        int bps = 0;
+        std::uint32_t ts = 0;
+
+        /// El paquete del bloque `bloque` (cada uno de `n10` × 10 ms).
+        void paqueteDe(std::int64_t bloque, std::size_t n10, rtc::Buffer& out) {
+            std::lock_guard<std::mutex> l(mu);
+            if (bloque > ultimoBloque) {
+                ultimoBloque = bloque;
+                paquete.Clear();
+                std::int16_t pcm[GeneradorAudio::kMuestras10ms];
+                for (std::size_t i = 0; i < n10 * 2 && paquete.size() == 0; ++i) {
+                    gen.siguiente(pcm);
+                    enc->Encode(ts, rtc::ArrayView<const int16_t>(pcm, GeneradorAudio::kMuestras10ms), &paquete);
+                    ts += GeneradorAudio::kMuestras10ms;
+                }
+            }
+            out.AppendData(paquete.data(), paquete.size());
+        }
+    };
+    std::map<std::string, std::shared_ptr<Audio>> audios;
+    rtc::scoped_refptr<webrtc::AudioEncoderFactory> audioReal = webrtc::CreateBuiltinAudioEncoderFactory();
+
+    std::shared_ptr<Audio> audio(const webrtc::SdpAudioFormat& f, int pt) {
+        const std::string clave = f.name + "/" + std::to_string(f.clockrate_hz) + "/" + std::to_string(f.num_channels);
+        std::lock_guard<std::mutex> l(mu);
+        auto& a = audios[clave];
+        if (!a) {
+            a = std::make_shared<Audio>();
+            a->enc = audioReal->MakeAudioEncoder(pt, f, absl::nullopt);
+            if (!a->enc) {
+                audios.erase(clave);
+                return nullptr;
+            }
+            a->enc->OnReceivedUplinkBandwidth(48000, absl::nullopt);
+        }
+        return a;
+    }
+};
+
+namespace {
+
+/// El «codificador» de cada participante en modo compartido.
+class ProxyVideo : public webrtc::VideoEncoder {
+   public:
+    ProxyVideo(std::shared_ptr<Central::Impl> c, webrtc::SdpVideoFormat f) : c_(std::move(c)), formato_(std::move(f)) {
+        rep_ = c_->proximoRep.fetch_add(1);
+    }
+    ~ProxyVideo() override { Release(); }
+
+    int InitEncode(const webrtc::VideoCodec* codec, const Settings&) override {
+        Release();
+        const int n = std::max<int>(1, codec->numberOfSimulcastStreams);
+        for (int i = 0; i < n; ++i) {
+            const bool simul = codec->numberOfSimulcastStreams > 1;
+            const auto& ss = codec->simulcastStream[i];
+            const int ancho = simul ? ss.width : codec->width;
+            const int alto = simul ? ss.height : codec->height;
+            const int fps = static_cast<int>(simul && ss.maxFramerate > 0 ? ss.maxFramerate : codec->maxFramerate);
+            const int bps = static_cast<int>((simul ? ss.maxBitrate : codec->maxBitrate) * 1000);
+            auto cod = c_->codificacion(codec->codecType, formato_, codec->width, codec->height, fuenteFps(codec), ancho, alto,
+                                        std::max(1, fps), std::max(30000, bps));
+            if (!cod) return WEBRTC_VIDEO_CODEC_ERROR;
+            auto s = std::make_shared<Salida>();
+            s->indice = simul ? i : -1;
+            s->repartidor = rep_;
+            s->activa = !simul || ss.active;
+            s->cb = cb_;
+            {
+                std::lock_guard<std::mutex> l(cod->mu);
+                cod->salidas.push_back(s);
+            }
+            cod->pedirClave();
+            capas_.push_back({cod, s});
+        }
+        return WEBRTC_VIDEO_CODEC_OK;
+    }
+    int32_t RegisterEncodeCompleteCallback(webrtc::EncodedImageCallback* cb) override {
+        cb_ = cb;
+        for (auto& c : capas_) {
+            std::lock_guard<std::mutex> l(c.salida->mu);
+            c.salida->cb = cb;
+        }
+        return 0;
+    }
+    int32_t Release() override {
+        for (auto& c : capas_) {
+            std::lock_guard<std::mutex> l(c.salida->mu);
+            c.salida->cb = nullptr;
+        }
+        capas_.clear();
+        return 0;
+    }
+    int32_t Encode(const webrtc::VideoFrame&, const std::vector<webrtc::VideoFrameType>* tipos) override {
+        // El cuadro no se usa (lo que sale lo pone la Central); solo los pedidos de keyframe.
+        if (tipos)
+            for (std::size_t i = 0; i < tipos->size() && i < capas_.size(); ++i)
+                if ((*tipos)[i] == webrtc::VideoFrameType::kVideoFrameKey) capas_[i].cod->pedirClave();
+        return WEBRTC_VIDEO_CODEC_OK;
+    }
+    void SetRates(const RateControlParameters& p) override {
+        // Dynacast y control de congestión: una capa sin bitrate no se entrega.
+        for (std::size_t i = 0; i < capas_.size(); ++i) {
+            const bool activa = p.bitrate.GetSpatialLayerSum(capas_.size() > 1 ? i : 0) > 0;
+            std::lock_guard<std::mutex> l(capas_[i].salida->mu);
+            if (activa && !capas_[i].salida->activa) capas_[i].cod->pedirClave();
+            capas_[i].salida->activa = activa;
+        }
+    }
+    EncoderInfo GetEncoderInfo() const override {
+        EncoderInfo i;
+        i.supports_simulcast = true;
+        i.implementation_name = "hinchada-compartido";
+        i.is_hardware_accelerated = true; // que libwebrtc no lo achique por «CPU»
+        i.scaling_settings = ScalingSettings(ScalingSettings::kOff);
+        i.has_trusted_rate_controller = true;
+        return i;
+    }
+
+   private:
+    static int fuenteFps(const webrtc::VideoCodec* codec) {
+        int f = static_cast<int>(codec->maxFramerate);
+        for (int i = 0; i < codec->numberOfSimulcastStreams; ++i)
+            f = std::max(f, static_cast<int>(codec->simulcastStream[i].maxFramerate));
+        return std::max(1, f);
+    }
+    struct Capa {
+        std::shared_ptr<Central::Impl::Codificacion> cod;
+        std::shared_ptr<Salida> salida;
+    };
+    std::shared_ptr<Central::Impl> c_;
+    webrtc::SdpVideoFormat formato_;
+    webrtc::EncodedImageCallback* cb_ = nullptr;
+    std::vector<Capa> capas_;
+    int rep_ = 0;
+};
+
+class FabricaProxyVideo : public webrtc::VideoEncoderFactory {
+   public:
+    explicit FabricaProxyVideo(std::shared_ptr<Central::Impl> c) : c_(std::move(c)) {}
+    std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override { return c_->reales->GetSupportedFormats(); }
+    std::unique_ptr<webrtc::VideoEncoder> CreateVideoEncoder(const webrtc::SdpVideoFormat& f) override {
+        return std::make_unique<ProxyVideo>(c_, f);
+    }
+
+   private:
+    std::shared_ptr<Central::Impl> c_;
+};
+
+/// El codificador de audio de cada participante en modo compartido.
+class ProxyAudio : public webrtc::AudioEncoder {
+   public:
+    ProxyAudio(std::unique_ptr<webrtc::AudioEncoder> propio, std::shared_ptr<Central::Impl::Audio> a, int pt)
+        : propio_(std::move(propio)), audio_(std::move(a)), pt_(pt) {}
+    int SampleRateHz() const override { return propio_->SampleRateHz(); }
+    size_t NumChannels() const override { return propio_->NumChannels(); }
+    int RtpTimestampRateHz() const override { return propio_->RtpTimestampRateHz(); }
+    size_t Num10MsFramesInNextPacket() const override { return propio_->Num10MsFramesInNextPacket(); }
+    size_t Max10MsFramesInAPacket() const override { return propio_->Max10MsFramesInAPacket(); }
+    int GetTargetBitrate() const override { return propio_->GetTargetBitrate(); }
+    void Reset() override { n_ = 0; }
+    bool SetFec(bool e) override { return propio_->SetFec(e); }
+    bool SetDtx(bool e) override { return propio_->SetDtx(e); }
+    bool GetDtx() const override { return propio_->GetDtx(); }
+    void OnReceivedUplinkBandwidth(int bps, absl::optional<int64_t> p) override { propio_->OnReceivedUplinkBandwidth(bps, p); }
+    void OnReceivedUplinkAllocation(webrtc::BitrateAllocationUpdate u) override { propio_->OnReceivedUplinkAllocation(u); }
+    void OnReceivedOverhead(size_t b) override { propio_->OnReceivedOverhead(b); }
+    absl::optional<std::pair<webrtc::TimeDelta, webrtc::TimeDelta>> GetFrameLengthRange() const override {
+        return propio_->GetFrameLengthRange();
+    }
+
+   protected:
+    EncodedInfo EncodeImpl(uint32_t ts, rtc::ArrayView<const int16_t>, rtc::Buffer* out) override {
+        if (n_ == 0) primerTs_ = ts;
+        const std::size_t n10 = std::max<std::size_t>(1, propio_->Num10MsFramesInNextPacket());
+        if (++n_ < n10) return {};
+        n_ = 0;
+        const std::int64_t bloque = rtc::TimeMillis() / static_cast<std::int64_t>(10 * n10);
+        const std::size_t antes = out->size();
+        audio_->paqueteDe(bloque, n10, *out);
+        EncodedInfo i;
+        i.encoded_bytes = out->size() - antes;
+        i.encoded_timestamp = primerTs_;
+        i.payload_type = pt_;
+        i.encoder_type = webrtc::AudioEncoder::CodecType::kOpus;
+        i.speech = true;
+        return i;
+    }
+
+   private:
+    std::unique_ptr<webrtc::AudioEncoder> propio_;
+    std::shared_ptr<Central::Impl::Audio> audio_;
+    int pt_;
+    std::size_t n_ = 0;
+    uint32_t primerTs_ = 0;
+};
+
+class FabricaProxyAudio : public webrtc::AudioEncoderFactory {
+   public:
+    explicit FabricaProxyAudio(std::shared_ptr<Central::Impl> c) : c_(std::move(c)), real_(webrtc::CreateBuiltinAudioEncoderFactory()) {}
+    std::vector<webrtc::AudioCodecSpec> GetSupportedEncoders() override { return real_->GetSupportedEncoders(); }
+    absl::optional<webrtc::AudioCodecInfo> QueryAudioEncoder(const webrtc::SdpAudioFormat& f) override {
+        return real_->QueryAudioEncoder(f);
+    }
+    std::unique_ptr<webrtc::AudioEncoder> MakeAudioEncoder(int pt, const webrtc::SdpAudioFormat& f,
+                                                           absl::optional<webrtc::AudioCodecPairId> id) override {
+        auto propio = real_->MakeAudioEncoder(pt, f, id);
+        if (!propio || f.name != "opus") return propio; // solo Opus se comparte
+        auto a = c_->audio(f, pt);
+        if (!a) return propio;
+        return std::make_unique<ProxyAudio>(std::move(propio), std::move(a), pt);
+    }
+
+   private:
+    std::shared_ptr<Central::Impl> c_;
+    rtc::scoped_refptr<webrtc::AudioEncoderFactory> real_;
+};
+
+} // namespace
+
+Central::Central(Emisora& e) : d_(std::make_shared<Impl>(e)) {
+    d_->arrancarRepartidores();
+    std::weak_ptr<Impl> w = d_;
+    e.escuchar([w](int ancho, int alto, int fps, const webrtc::VideoFrame& f) {
+        if (auto d = w.lock()) d->cuadro(ancho, alto, fps, f);
+    });
+}
+
+Central::~Central() {
+    d_->emisora.escuchar({});
+    d_->parar = true;
+    for (auto& r : d_->repartidores) {
+        r->cv.notify_all();
+        r->hilo.join();
+    }
+    std::lock_guard<std::mutex> l(d_->mu);
+    for (auto& [k, c] : d_->codificaciones) {
+        c->cv.notify_all();
+        if (c->hilo.joinable()) c->hilo.join();
+        c->enc->Release();
+    }
+}
+
+std::unique_ptr<webrtc::VideoEncoderFactory> Central::fabricaVideo() { return std::make_unique<FabricaProxyVideo>(d_); }
+
+rtc::scoped_refptr<webrtc::AudioEncoderFactory> Central::fabricaAudio() {
+    return rtc::make_ref_counted<FabricaProxyAudio>(d_);
+}
+
+int Central::codificaciones() const {
+    std::lock_guard<std::mutex> l(d_->mu);
+    return static_cast<int>(d_->codificaciones.size());
+}
+
+// ============================================================================
+// Fabrica
+// ============================================================================
+
+Fabrica::Fabrica(int indice, const AjustesRtc& a, Central* central) : indice_(indice) {
+    static std::once_flag ssl;
+    std::call_once(ssl, [] {
+        rtc::LogMessage::LogToDebug(rtc::LS_NONE);
+        rtc::InitializeSSL();
+    });
+    red_ = rtc::Thread::CreateWithSocketServer();
+    trabajo_ = rtc::Thread::Create();
+    senal_ = rtc::Thread::Create();
+    red_->SetName("hinchada-red-" + std::to_string(indice), nullptr);
+    trabajo_->SetName("hinchada-trabajo-" + std::to_string(indice), nullptr);
+    senal_->SetName("hinchada-senal-" + std::to_string(indice), nullptr);
+    red_->Start();
+    trabajo_->Start();
+    senal_->Start();
+    const bool decodAudio = a.decodificarAudio;
+    auto adm = trabajo_->BlockingCall(
+        [decodAudio] { return rtc::scoped_refptr<webrtc::AudioDeviceModule>(rtc::make_ref_counted<AdmMudo>(decodAudio)); });
+    std::unique_ptr<webrtc::VideoEncoderFactory> codif;
+    rtc::scoped_refptr<webrtc::AudioEncoderFactory> codifAudio;
+    if (a.compartido && central) {
+        codif = central->fabricaVideo();
+        codifAudio = central->fabricaAudio();
+    } else {
+        codif = std::make_unique<FabricaReal>();
+        codifAudio = webrtc::CreateBuiltinAudioEncoderFactory();
+    }
+    pcf_ = webrtc::CreatePeerConnectionFactory(red_.get(), trabajo_.get(), senal_.get(), adm, codifAudio,
+                                               webrtc::CreateBuiltinAudioDecoderFactory(), std::move(codif),
+                                               std::make_unique<FabricaDecodificadores>(a.decodificarPct),
+                                               nullptr /* mezclador por defecto */, nullptr /* sin procesamiento de audio */);
+}
+
+Fabrica::~Fabrica() {
+    pcf_ = nullptr;
+    senal_->Stop();
+    trabajo_->Stop();
+    red_->Stop();
+}
+
+void Fabrica::tarea(std::function<void()> f) { senal_->PostTask([f = std::move(f)] { f(); }); }
+
+void Fabrica::tareaEn(int ms, std::function<void()> f) {
+    senal_->PostDelayedTask([f = std::move(f)] { f(); }, webrtc::TimeDelta::Millis(ms));
+}
+
+std::uint64_t Fabrica::descartados() { return g_descartados.load(); }
+
+// ============================================================================
+// Recepción y estadísticas
+// ============================================================================
+
+void SumideroVideo::OnFrame(const webrtc::VideoFrame& f) {
+    cuadros_.fetch_add(1, std::memory_order_relaxed);
+    ancho_.store(f.width(), std::memory_order_relaxed);
+    alto_.store(f.height(), std::memory_order_relaxed);
+}
+
+void EstadoStats::leer(const webrtc::RTCStatsReport& r, MuestraParticipante& m,
+                       const std::function<std::string(const std::string&, const std::string&)>& pistaDeMid,
+                       const std::function<std::string(const std::string&)>& pistaLocal,
+                       const std::function<std::int64_t(const std::string&)>& decodificados,
+                       const std::function<std::string(const std::string&)>& publicadorDe) {
+    const double t = static_cast<double>(r.timestamp().us()) / 1e6;
+    const double dt = tPrevio_ > 0 ? t - tPrevio_ : 0;
+    tPrevio_ = t;
+    const auto delta = [&](const std::string& id, double Previo::*campo, double ahora) {
+        Previo& p = previos_[id];
+        const double d = ahora - p.*campo;
+        p.*campo = ahora;
+        return d < 0 ? 0 : d;
+    };
+    const auto tasa = [&](double d) { return dt > 0 ? d / dt : 0; };
+    const bool hayDt = dt > 0.2;
+
+    // Transporte: lo que entra y sale de verdad (incluye RTCP, retransmisiones, DTLS…).
+    for (const auto* tr : r.GetStatsOfType<webrtc::RTCTransportStats>()) {
+        const double sb = delta(tr->id() + "/s", &Previo::bytes, static_cast<double>(tr->bytes_sent.value_or(0)));
+        const double rb = delta(tr->id() + "/r", &Previo::bytes, static_cast<double>(tr->bytes_received.value_or(0)));
+        if (hayDt) {
+            m.subidaKbps += tasa(sb) * 8 / 1000;
+            m.bajadaKbps += tasa(rb) * 8 / 1000;
+        }
+        if (tr->selected_candidate_pair_id) {
+            if (const auto* par = r.GetAs<webrtc::RTCIceCandidatePairStats>(*tr->selected_candidate_pair_id)) {
+                if (par->current_round_trip_time) m.rttMs = std::max(m.rttMs, *par->current_round_trip_time * 1000);
+                if (par->available_outgoing_bitrate)
+                    m.bweSalidaKbps = std::max(m.bweSalidaKbps, 0.0) + *par->available_outgoing_bitrate / 1000;
+            }
+        }
+    }
+    // Lo que se manda, por capa.
+    for (const auto* o : r.GetStatsOfType<webrtc::RTCOutboundRtpStreamStats>()) {
+        StreamSalida s;
+        s.tipo = o->kind.value_or("");
+        s.rid = o->rid.value_or("");
+        s.activo = o->active.value_or(true);
+        std::string track;
+        if (o->media_source_id)
+            if (const auto* ms = r.GetAs<webrtc::RTCMediaSourceStats>(*o->media_source_id)) track = ms->track_identifier.value_or("");
+        s.pista = pistaLocal(track);
+        const double b = delta(o->id(), &Previo::bytes,
+                               static_cast<double>(o->bytes_sent.value_or(0) + o->header_bytes_sent.value_or(0)));
+        const double fs = delta(o->id(), &Previo::cuadros, static_cast<double>(o->frames_sent.value_or(0)));
+        const double fe = delta(o->id(), &Previo::cuadros2, static_cast<double>(o->frames_encoded.value_or(0)));
+        const double pli = delta(o->id(), &Previo::pli, static_cast<double>(o->pli_count.value_or(0)));
+        const double nack = delta(o->id(), &Previo::nack, static_cast<double>(o->nack_count.value_or(0)));
+        if (!hayDt) continue;
+        s.kbps = tasa(b) * 8 / 1000;
+        s.fps = tasa(fs);
+        s.fpsCodificados = tasa(fe);
+        s.ancho = static_cast<int>(o->frame_width.value_or(0));
+        s.alto = static_cast<int>(o->frame_height.value_or(0));
+        s.limitacion = o->quality_limitation_reason.value_or("");
+        if (s.limitacion == "none") s.limitacion.clear();
+        s.pli = static_cast<std::uint32_t>(pli);
+        s.nack = static_cast<std::uint32_t>(nack);
+        if (o->remote_id)
+            if (const auto* ri = r.GetAs<webrtc::RTCRemoteInboundRtpStreamStats>(*o->remote_id)) {
+                if (ri->round_trip_time) s.rttMs = *ri->round_trip_time * 1000;
+                if (ri->fraction_lost) s.perdidaPct = *ri->fraction_lost * 100;
+            }
+        m.salidas.push_back(std::move(s));
+    }
+    // Lo que llega, por pista.
+    for (const auto* in : r.GetStatsOfType<webrtc::RTCInboundRtpStreamStats>()) {
+        StreamEntrada e;
+        e.tipo = in->kind.value_or("");
+        const std::string track = in->track_identifier.value_or("");
+        e.pista = pistaDeMid(in->mid.value_or(""), track);
+        e.de = publicadorDe(e.pista);
+        const double b = delta(in->id(), &Previo::bytes,
+                               static_cast<double>(in->bytes_received.value_or(0) + in->header_bytes_received.value_or(0)));
+        const double pq = delta(in->id(), &Previo::paquetes, static_cast<double>(in->packets_received.value_or(0)));
+        const double pe = delta(in->id(), &Previo::perdidos, static_cast<double>(in->packets_lost.value_or(0)));
+        const double fr = delta(in->id(), &Previo::cuadros, static_cast<double>(in->frames_received.value_or(0)));
+        const double fz = delta(in->id(), &Previo::congel, static_cast<double>(in->freeze_count.value_or(0)));
+        const double oc = delta(in->id(), &Previo::ocultas, static_cast<double>(in->concealed_samples.value_or(0)));
+        const double mu = delta(in->id(), &Previo::muestras, static_cast<double>(in->total_samples_received.value_or(0)));
+        // Los cuadros que salieron del decodificador los cuenta el sumidero (si hay).
+        const std::int64_t dec = decodificados(track);
+        Previo& pv = previos_[in->id()];
+        const double dd = dec >= 0 && pv.decod >= 0 ? static_cast<double>(dec) - pv.decod : 0;
+        pv.decod = dec >= 0 ? static_cast<double>(dec) : -1;
+        if (!hayDt) continue;
+        e.kbps = tasa(b) * 8 / 1000;
+        e.paquetes = static_cast<std::int64_t>(pq);
+        e.perdidos = static_cast<std::int64_t>(pe);
+        if (in->jitter) e.jitterMs = *in->jitter * 1000;
+        if (e.tipo == "video") {
+            e.fps = tasa(fr);
+            e.fpsDecodificados = dec >= 0 ? tasa(std::max(0.0, dd)) : tasa(delta(in->id() + "/d", &Previo::cuadros,
+                                                                                static_cast<double>(in->frames_decoded.value_or(0))));
+            e.decodifica = dec >= 0 ? true : in->frames_decoded.value_or(0) > 0;
+            e.ancho = static_cast<int>(in->frame_width.value_or(0));
+            e.alto = static_cast<int>(in->frame_height.value_or(0));
+            e.congelamientos = static_cast<std::uint32_t>(fz);
+            e.cortado = fz > 0 || (e.fps > 1 && e.decodifica && e.fpsDecodificados < 0.5);
+        } else {
+            if (in->audio_level && *in->audio_level > 0) e.nivelDb = 20 * std::log10(*in->audio_level);
+            e.ocultamientoPct = mu > 0 ? 100.0 * oc / mu : 0;
+            e.cortado = mu > 0 && oc / mu > 0.5;
+        }
+        m.entradas.push_back(std::move(e));
+    }
+}
+
+webrtc::PeerConnectionInterface::RTCConfiguration configuracionPc(
+    const std::vector<webrtc::PeerConnectionInterface::IceServer>& ice, bool soloRelay) {
+    webrtc::PeerConnectionInterface::RTCConfiguration c;
+    c.sdp_semantics = webrtc::SdpSemantics::kUnifiedPlan;
+    c.bundle_policy = webrtc::PeerConnectionInterface::kBundlePolicyMaxBundle;
+    c.rtcp_mux_policy = webrtc::PeerConnectionInterface::kRtcpMuxPolicyRequire;
+    c.continual_gathering_policy = webrtc::PeerConnectionInterface::GATHER_CONTINUALLY; // como el SDK
+    // Un socket UDP por conexión y por interfaz: con cientos de participantes por
+    // proceso, cada descriptor cuenta (en macOS libwebrtc usa select(): tope 1024).
+    c.tcp_candidate_policy = webrtc::PeerConnectionInterface::kTcpCandidatePolicyDisabled;
+    c.max_ipv6_networks = 0;
+    c.servers = ice;
+    if (soloRelay) c.type = webrtc::PeerConnectionInterface::kRelay;
+    return c;
+}
+
+void preferirCodec(webrtc::PeerConnectionFactoryInterface* pcf, webrtc::RtpTransceiverInterface* t, cricket::MediaType tipo,
+                   const std::string& codec) {
+    const auto caps = pcf->GetRtpSenderCapabilities(tipo);
+    std::string buscado = codec;
+    std::transform(buscado.begin(), buscado.end(), buscado.begin(), ::tolower);
+    std::vector<webrtc::RtpCodecCapability> primero, resto;
+    for (const auto& c : caps.codecs) {
+        std::string n = c.name;
+        std::transform(n.begin(), n.end(), n.begin(), ::tolower);
+        (n == buscado ? primero : resto).push_back(c);
+    }
+    if (primero.empty()) return;
+    primero.insert(primero.end(), resto.begin(), resto.end());
+    t->SetCodecPreferences(primero);
+}
+
+} // namespace hinchada

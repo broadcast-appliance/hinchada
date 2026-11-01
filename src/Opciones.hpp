@@ -1,0 +1,141 @@
+// ============================================================================
+// src/Opciones.hpp — qué prueba correr (línea de comandos y perfil JSON)
+//
+// Todo se puede dar por línea de comandos o en un perfil JSON (--perfil), con las
+// mismas claves que las opciones sin los guiones («participantes», «video»…); lo
+// de la línea de comandos pisa al perfil. Los grupos (roles con proporciones,
+// distintas vistas, etc.) van en el perfil; la línea de comandos arma hasta tres
+// grupos (publicadores, solo audio, suscriptores). Ver README.md.
+//
+// El secreto de LiveKit NUNCA va acá: se lee de una variable de entorno
+// (--secreto-env, por defecto LIVEKIT_API_SECRET) o del almacén de credenciales
+// cifrado (--credencial), y se guarda en memoria aparte (Secreto).
+// ============================================================================
+#pragma once
+
+#include "Ws.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace hinchada {
+
+struct Grupo {
+    std::string nombre;
+    int cantidad = 0;
+    bool video = true;
+    bool audio = true;
+    int ancho = 1280, alto = 720, fps = 30;
+    bool simulcast = true;
+    std::string codec = "vp8";
+    /// "todos", "ninguno" o un número (cuántos publicadores ve cada uno).
+    std::string suscribir = "todos";
+    /// Lo que pide ver de cada video (stream adaptativo): 0×0 = el tamaño publicado.
+    int vistaAncho = 0, vistaAlto = 0;
+    /// Gateway: la calidad que el operador le pide al invitado («720p», «360p»).
+    std::string calidad = "720p";
+};
+
+struct Limites { ///< cuándo una rampa encontró el techo
+    double cpuLibreMin = 10;     ///< % de CPU libre del probador (o del servidor si se mide)
+    double perdidaMax = 5;       ///< % de paquetes perdidos
+    double decodificadosMin = 80; ///< % de cuadros decodificados sobre recibidos
+    double fallidosMax = 5;       ///< % de participantes que no conectan
+};
+
+struct Opciones {
+    std::string comando = "correr"; ///< correr, coordinar, trabajar, sonda, clave, token, ayuda
+    std::string subcomando;         ///< para «clave»: guardar, borrar
+
+    // Servidor
+    std::string servidor = "livekit"; ///< livekit | gateway
+    std::string url;                  ///< ws(s)://host:puerto (LiveKit) o https://host:puerto (gateway)
+    std::string sala = "carga";
+    std::string apiKey;
+    std::string secretoEnv = "LIVEKIT_API_SECRET";
+    std::string credencial;        ///< nombre en el almacén cifrado
+    std::string credencialesDir;   ///< carpeta del almacén (vacío: la del bundle o al lado del programa)
+    std::string livekitCamino = "auto"; ///< auto (v1 y si no, v0), v1 (una conexión), v0 (dos)
+    std::string tokenEnv;          ///< gateway: variable con el token de invitado (o el PIN)
+    OpcionesTls tls;
+
+    // Qué se manda y cómo
+    std::string modo = "real";     ///< real (cada uno codifica) | compartido (una codificación por capa)
+    double decodificar = 100;      ///< % de los videos recibidos que se decodifican
+    bool decodificarAudio = true;
+    std::string videoArchivo;      ///< .y4m
+    std::string audioArchivo;      ///< .wav
+    std::vector<Grupo> grupos;
+    std::string prefijo = "carga"; ///< de las identidades: carga-0001…
+
+    // Tiempos
+    double duracionS = 120;
+    double entradaCadaMs = 100;    ///< entre la entrada de un participante y la siguiente
+    int rampaPaso = 0;             ///< 0 = sin rampa
+    double rampaCadaS = 30;
+    Limites limites;
+
+    // Escala
+    int fabricas = 0;              ///< PeerConnectionFactory por proceso (0 = según núcleos)
+    int porProceso = 0;            ///< participantes por proceso (0 = el defecto de la plataforma)
+    int procesos = 0;              ///< procesos locales (0 = los que hagan falta)
+
+    // Medición y salida
+    std::vector<std::string> vigilar; ///< nombres de procesos a medir (livekit-server, ba-gateway…)
+    std::string prometheus;           ///< URL de /metrics del servidor
+    std::string salida;               ///< carpeta del informe (vacío: ./carga-<fecha>)
+    bool detalle = false;             ///< cada stream en el JSONL
+    int mostrar = 6;                  ///< streams que se muestran en consola
+    bool silencioso = false;
+
+    // Coordinación
+    std::string coordinador;          ///< host:puerto (trabajar, sonda)
+    int puerto = 7890;                ///< el del coordinador
+    int trabajadores = 0;             ///< coordinar: cuántos esperar (además de los locales)
+    std::string nombre;               ///< del trabajador o la sonda (vacío: el host)
+    std::string claveCoordinacion;    ///< para que no se sume cualquiera (variable HINCHADA_CLAVE)
+    bool abierto = false;             ///< correr: aceptar sondas de otras máquinas (si no, solo 127.0.0.1)
+};
+
+/// Lee la línea de comandos (y el perfil, si hay). false con `error`.
+bool leerOpciones(int argc, char** argv, Opciones& o, std::string& error);
+/// Aplica un perfil JSON (mismas claves que las opciones). false con `error`.
+bool aplicarPerfil(const nlohmann::json& j, Opciones& o, std::string& error);
+/// El perfil completo (para el informe y para pasárselo a los trabajadores).
+nlohmann::json aJson(const Opciones& o);
+nlohmann::json aJson(const Grupo& g);
+
+/// «2m», «90s», «1h», «500ms» o un número (segundos). −1 si no se entiende.
+double leerDuracion(const std::string& s);
+/// «720p», «360p», «1280x720», «1280x720@30». false si no se entiende.
+bool leerResolucion(const std::string& s, int& ancho, int& alto, int& fps);
+/// «10», «25%» sobre `total`.
+int leerCantidad(const std::string& s, int total);
+
+std::string ayuda();
+
+/// El total de participantes de todos los grupos.
+int totalParticipantes(const Opciones& o);
+
+/// El secreto de la API de LiveKit, de la variable de entorno o del almacén
+/// cifrado. Nunca se imprime ni se escribe en claro.
+class Secreto {
+   public:
+    /// false con `error` (sin el valor).
+    bool cargar(const Opciones& o, std::string& error);
+    const std::string& valor() const { return v_; }
+    bool vacio() const { return v_.empty(); }
+    ~Secreto();
+
+   private:
+    std::string v_;
+};
+
+/// La carpeta del almacén de credenciales: --credenciales o «credenciales» al
+/// lado del programa.
+std::string carpetaCredenciales(const Opciones& o);
+
+} // namespace hinchada

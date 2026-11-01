@@ -1,0 +1,9 @@
+{
+  "//": "Busca el techo: entra de a 10 cada 30 s (todos publican y ven a todos) hasta 200 o hasta que se pase un límite; después mide 1 minuto ahí.",
+  "rampa": "10,30s",
+  "limite": "cpu=10,perdida=5,decodificados=80,fallidos=5",
+  "durante": "1m",
+  "grupos": [
+    {"nombre": "todos", "cantidad": 200, "video": "720p", "audio": true, "suscribir": "todos", "vista": "320x180"}
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "//": "Un orador en 720p con simulcast y tres que lo miran chiquito (320x180): el servidor tiene que apagar las capas h y f del orador (dynacast). Se ve en «capas activas».",
+  "durante": "30s",
+  "grupos": [
+    {"nombre": "orador", "cantidad": 1, "video": "720p", "audio": true, "suscribir": "ninguno"},
+    {"nombre": "miran-chico", "cantidad": 3, "video": "no", "audio": false, "suscribir": "todos", "vista": "320x180"}
+  ]
+}

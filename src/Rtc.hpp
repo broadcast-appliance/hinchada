@@ -1,0 +1,187 @@
+// ============================================================================
+// src/Rtc.hpp — lo de libwebrtc que comparten todos los participantes
+//
+//   Fabrica      una PeerConnectionFactory con sus tres hilos (red, trabajo,
+//                señalización) y su módulo de audio SIN dispositivo: nada sale
+//                por los parlantes ni entra por un micrófono. El módulo tira de
+//                la reproducción cada 10 ms porque sin eso libwebrtc no
+//                decodifica el audio recibido (NetEq se consume desde ahí); lo
+//                decodificado se mide y se tira. Varias fábricas reparten la
+//                carga de red y de señalización entre núcleos.
+//   Emisora      los hilos que generan el video (uno por tamaño) y el audio y
+//                los reparten a las fuentes de cada participante.
+//   Codificadores  modo real: las fábricas de libwebrtc envueltas en el adaptador
+//                de simulcast (como Chrome). Modo compartido: ver Central.
+//   Decodificadores  reales para el % pedido de los videos recibidos; el resto
+//                se recibe y se descarta sin decodificar (y se cuenta).
+//   Central      modo compartido: una codificación por capa (por tamaño y
+//                bitrate) y la misma salida para todos los que publican: el
+//                servidor ve el tráfico de N publicadores con la CPU de uno.
+//   EstadoStats  de getStats a la Muestra (tasas y deltas por stream).
+//
+// Todo esto se compila sin RTTI (como libwebrtc).
+// ============================================================================
+#pragma once
+
+#include "Generadores.hpp"
+#include "Metricas.hpp"
+
+#include "api/media_stream_interface.h"
+#include "api/notifier.h"
+#include "api/peer_connection_interface.h"
+#include "api/scoped_refptr.h"
+#include "api/stats/rtc_stats_report.h"
+#include "api/video/video_frame.h"
+#include "api/video/video_sink_interface.h"
+#include "media/base/adapted_video_track_source.h"
+#include "rtc_base/thread.h"
+
+#include <atomic>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace hinchada {
+
+struct AjustesRtc {
+    bool compartido = false;
+    double decodificarPct = 100;
+    bool decodificarAudio = true;
+};
+
+class Central;
+
+/// Fuente de video de un participante: recibe los cuadros de la Emisora.
+class FuenteVideo : public rtc::AdaptedVideoTrackSource {
+   public:
+    void entregar(const webrtc::VideoFrame& f) { OnFrame(f); }
+    SourceState state() const override { return kLive; }
+    bool remote() const override { return false; }
+    bool is_screencast() const override { return false; }
+    absl::optional<bool> needs_denoising() const override { return false; }
+};
+
+/// Fuente de audio de un participante: PCM de 16 bits, 48 kHz mono, de a 10 ms.
+class FuenteAudio : public webrtc::Notifier<webrtc::AudioSourceInterface> {
+   public:
+    void entregar(const std::int16_t* pcm, std::size_t muestras);
+    SourceState state() const override { return kLive; }
+    bool remote() const override { return false; }
+    void AddSink(webrtc::AudioTrackSinkInterface* s) override;
+    void RemoveSink(webrtc::AudioTrackSinkInterface* s) override;
+
+   private:
+    std::mutex mu_;
+    std::vector<webrtc::AudioTrackSinkInterface*> sumideros_;
+};
+
+class Emisora {
+   public:
+    Emisora(std::string y4m, std::string wav);
+    ~Emisora();
+    bool ok(std::string& error) const;
+    /// `pulso`: solo un cuadro cada tanto (modo compartido: alcanza para que la
+    /// pila configure el codificador; lo que sale lo pone la Central).
+    void agregarVideo(int ancho, int alto, int fps, rtc::scoped_refptr<FuenteVideo> f, bool pulso);
+    void quitarVideo(FuenteVideo* f);
+    void agregarAudio(rtc::scoped_refptr<FuenteAudio> f);
+    void quitarAudio(FuenteAudio* f);
+    /// Cada cuadro generado, a tamaño completo (para la Central).
+    void escuchar(std::function<void(int ancho, int alto, int fps, const webrtc::VideoFrame&)> f);
+    void parar();
+
+   private:
+    struct Canal;
+    Canal& canal(int ancho, int alto, int fps);
+    std::string y4m_, error_;
+    std::mutex mu_;
+    std::vector<std::unique_ptr<Canal>> canales_;
+    std::function<void(int, int, int, const webrtc::VideoFrame&)> oyente_;
+    std::vector<rtc::scoped_refptr<FuenteAudio>> audios_;
+    std::unique_ptr<GeneradorAudio> audio_;
+    std::atomic<bool> parar_{false};
+    std::thread hiloAudio_;
+};
+
+class Fabrica {
+   public:
+    Fabrica(int indice, const AjustesRtc& a, Central* central);
+    ~Fabrica();
+    bool ok() const { return pcf_ != nullptr; }
+    rtc::Thread* senal() const { return senal_.get(); }
+    webrtc::PeerConnectionFactoryInterface* pcf() const { return pcf_.get(); }
+    int indice() const { return indice_; }
+    void tarea(std::function<void()> f);
+    void tareaEn(int ms, std::function<void()> f);
+    /// Cuadros recibidos y descartados sin decodificar (--decodificar menos de 100).
+    static std::uint64_t descartados();
+
+   private:
+    int indice_;
+    std::unique_ptr<rtc::Thread> red_, trabajo_, senal_;
+    rtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> pcf_;
+};
+
+/// Modo compartido. Ver Rtc.cpp.
+class Central {
+   public:
+    explicit Central(Emisora& e);
+    ~Central();
+    std::unique_ptr<webrtc::VideoEncoderFactory> fabricaVideo();
+    rtc::scoped_refptr<webrtc::AudioEncoderFactory> fabricaAudio();
+    /// Cuántas codificaciones reales hay (para el informe).
+    int codificaciones() const;
+
+    struct Impl;
+
+   private:
+    std::shared_ptr<Impl> d_;
+};
+
+/// Cuenta lo que sale del decodificador para un video recibido.
+class SumideroVideo : public rtc::VideoSinkInterface<webrtc::VideoFrame> {
+   public:
+    void OnFrame(const webrtc::VideoFrame& f) override;
+    std::uint64_t cuadros() const { return cuadros_.load(); }
+    int ancho() const { return ancho_.load(); }
+    int alto() const { return alto_.load(); }
+
+   private:
+    std::atomic<std::uint64_t> cuadros_{0};
+    std::atomic<int> ancho_{0}, alto_{0};
+};
+
+/// Lo que se acuerda entre una lectura de getStats y la siguiente (por PeerConnection).
+class EstadoStats {
+   public:
+    /// Suma a `m` lo de este informe. `pistaDeMid(mid, trackId)` da el sid de lo
+    /// recibido; `pistaLocal(trackId)` el de lo enviado; `decodificados(trackId)`
+    /// los cuadros que salieron del decodificador (acumulados, del sumidero).
+    void leer(const webrtc::RTCStatsReport& r, MuestraParticipante& m,
+              const std::function<std::string(const std::string&, const std::string&)>& pistaDeMid,
+              const std::function<std::string(const std::string&)>& pistaLocal,
+              const std::function<std::int64_t(const std::string&)>& decodificados,
+              const std::function<std::string(const std::string&)>& publicadorDe);
+
+   private:
+    struct Previo {
+        double bytes = 0, paquetes = 0, perdidos = 0, cuadros = 0, cuadros2 = 0, congel = 0, ocultas = 0, muestras = 0;
+        double pli = 0, nack = 0, decod = -1;
+    };
+    std::map<std::string, Previo> previos_;
+    double tPrevio_ = -1;
+};
+
+/// La configuración de PeerConnection que usan los participantes.
+webrtc::PeerConnectionInterface::RTCConfiguration configuracionPc(
+    const std::vector<webrtc::PeerConnectionInterface::IceServer>& ice, bool soloRelay);
+
+/// Pone `codec` (y sus rtx) primero en las preferencias del transceptor.
+void preferirCodec(webrtc::PeerConnectionFactoryInterface* pcf, webrtc::RtpTransceiverInterface* t,
+                   cricket::MediaType tipo, const std::string& codec);
+
+} // namespace hinchada

@@ -1,0 +1,513 @@
+// ============================================================================
+// src/Opciones.cpp — ver Opciones.hpp
+// ============================================================================
+#include "Opciones.hpp"
+
+#include "Credenciales.hpp"
+#include "Plataforma.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <set>
+#include <sstream>
+
+namespace hinchada {
+namespace {
+
+using json = nlohmann::json;
+
+std::string comoTexto(const json& v) {
+    if (v.is_string()) return v.get<std::string>();
+    if (v.is_boolean()) return v.get<bool>() ? "si" : "no";
+    if (v.is_number_integer()) return std::to_string(v.get<long long>());
+    if (v.is_number()) {
+        std::ostringstream s;
+        s << v.get<double>();
+        return s.str();
+    }
+    return v.dump();
+}
+
+bool siNo(const std::string& s, bool porDefecto) {
+    if (s == "si" || s == "sí" || s == "true" || s == "1" || s == "on") return true;
+    if (s == "no" || s == "false" || s == "0" || s == "off") return false;
+    return porDefecto;
+}
+
+std::vector<std::string> partir(const std::string& s, char sep) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (const char c : s) {
+        if (c == sep) {
+            if (!cur.empty()) out.push_back(cur);
+            cur.clear();
+        } else {
+            cur += c;
+        }
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+bool terminaEn(const std::string& s, const std::string& fin) {
+    return s.size() >= fin.size() && s.compare(s.size() - fin.size(), fin.size(), fin) == 0;
+}
+
+/// Lo que define un grupo (de la línea de comandos o de un grupo del perfil).
+bool aplicarGrupo(const json& j, Grupo& g, std::string& error) {
+    for (const auto& [k, v] : j.items()) {
+        if (k.rfind("//", 0) == 0) continue; // comentario
+        const std::string s = comoTexto(v);
+        if (k == "nombre") g.nombre = s;
+        else if (k == "cantidad") g.cantidad = std::max(0, std::atoi(s.c_str()));
+        else if (k == "video") {
+            if (s == "no" || s == "false") {
+                g.video = false;
+            } else if (s != "si" && s != "true") {
+                g.video = true;
+                if (!leerResolucion(s, g.ancho, g.alto, g.fps)) {
+                    error = "resolución no válida: " + s;
+                    return false;
+                }
+            }
+        } else if (k == "audio") g.audio = siNo(s, true);
+        else if (k == "simulcast") g.simulcast = siNo(s, true);
+        else if (k == "codec") {
+            g.codec = s;
+            std::transform(g.codec.begin(), g.codec.end(), g.codec.begin(), ::tolower);
+        } else if (k == "suscribir") g.suscribir = s;
+        else if (k == "vista") {
+            int fps = 0;
+            if (s == "auto" || s.empty()) {
+                g.vistaAncho = g.vistaAlto = 0;
+            } else if (!leerResolucion(s, g.vistaAncho, g.vistaAlto, fps)) {
+                error = "vista no válida: " + s;
+                return false;
+            }
+        } else if (k == "calidad") g.calidad = s;
+        else if (k != "rol") {
+            error = "clave de grupo desconocida: " + k;
+            return false;
+        }
+    }
+    if (g.suscribir != "todos" && g.suscribir != "ninguno" &&
+        (g.suscribir.empty() || g.suscribir.find_first_not_of("0123456789") != std::string::npos)) {
+        error = "suscribir: «todos», «ninguno» o un número";
+        return false;
+    }
+    return true;
+}
+
+const std::set<std::string>& clavesDeGrupo() {
+    static const std::set<std::string> k = {"participantes", "publicadores", "solo-audio", "video",
+                                            "audio",         "simulcast",    "codec",      "suscribir",
+                                            "vista",         "calidad"};
+    return k;
+}
+
+} // namespace
+
+double leerDuracion(const std::string& s) {
+    if (s.empty()) return -1;
+    char* fin = nullptr;
+    const double v = std::strtod(s.c_str(), &fin);
+    if (fin == s.c_str() || v < 0) return -1;
+    const std::string u(fin);
+    if (u.empty() || u == "s") return v;
+    if (u == "ms") return v / 1000.0;
+    if (u == "m" || u == "min") return v * 60;
+    if (u == "h") return v * 3600;
+    return -1;
+}
+
+bool leerResolucion(const std::string& s, int& ancho, int& alto, int& fps) {
+    std::string r = s;
+    const std::size_t arroba = r.find('@');
+    if (arroba != std::string::npos) {
+        fps = std::atoi(r.c_str() + arroba + 1);
+        r = r.substr(0, arroba);
+    }
+    if (!r.empty() && (r.back() == 'p' || r.back() == 'P')) {
+        const int h = std::atoi(r.c_str());
+        if (h <= 0) return false;
+        alto = h;
+        ancho = (h * 16 / 9 + 1) & ~1;
+        if (arroba == std::string::npos) fps = h >= 720 ? 30 : (h >= 540 ? 25 : 20);
+        return true;
+    }
+    const std::size_t x = r.find_first_of("xX");
+    if (x == std::string::npos) return false;
+    ancho = std::atoi(r.c_str());
+    alto = std::atoi(r.c_str() + x + 1);
+    if (arroba == std::string::npos && fps <= 0) fps = 30;
+    return ancho > 0 && alto > 0 && fps > 0;
+}
+
+int leerCantidad(const std::string& s, int total) {
+    if (s.empty()) return 0;
+    if (s.back() == '%') return static_cast<int>(std::lround(std::atof(s.c_str()) * total / 100.0));
+    return std::max(0, std::atoi(s.c_str()));
+}
+
+bool aplicarPerfil(const json& j, Opciones& o, std::string& error) {
+    if (!j.is_object()) {
+        error = "el perfil tiene que ser un objeto JSON";
+        return false;
+    }
+    json grupoCli = json::object();
+    for (const auto& [k, v] : j.items()) {
+        if (k == "grupos" || k.rfind("//", 0) == 0) continue; // «//»: comentario
+        if (clavesDeGrupo().count(k)) {
+            grupoCli[k] = v;
+            continue;
+        }
+        const std::string s = comoTexto(v);
+        if (k == "comando") o.comando = s;
+        else if (k == "servidor") o.servidor = s;
+        else if (k == "url") o.url = s;
+        else if (k == "sala") o.sala = s;
+        else if (k == "api-key") o.apiKey = s;
+        else if (k == "secreto-env") o.secretoEnv = s;
+        else if (k == "credencial") o.credencial = s;
+        else if (k == "credenciales") o.credencialesDir = s;
+        else if (k == "camino") o.livekitCamino = s;
+        else if (k == "token-env") o.tokenEnv = s;
+        else if (k == "ca") o.tls.cacert = s;
+        else if (k == "inseguro") o.tls.inseguro = siNo(s, true);
+        else if (k == "modo") o.modo = s;
+        else if (k == "decodificar") {
+            if (s == "todo" || s == "todos") o.decodificar = 100;
+            else if (s == "nada" || s == "ninguno") o.decodificar = 0;
+            else o.decodificar = std::clamp(std::atof(s.c_str()), 0.0, 100.0);
+        } else if (k == "decodificar-audio") o.decodificarAudio = siNo(s, true);
+        else if (k == "video-archivo") o.videoArchivo = s;
+        else if (k == "audio-archivo") o.audioArchivo = s;
+        else if (k == "prefijo") o.prefijo = s;
+        else if (k == "durante") o.duracionS = leerDuracion(s);
+        else if (k == "entrada-cada") o.entradaCadaMs = leerDuracion(s) * 1000.0;
+        else if (k == "rampa") {
+            const auto p = partir(s, ',');
+            o.rampaPaso = p.empty() ? 0 : std::atoi(p[0].c_str());
+            if (p.size() > 1) o.rampaCadaS = leerDuracion(p[1]);
+        } else if (k == "limite") {
+            for (const std::string& par : partir(s, ',')) {
+                const std::size_t ig = par.find('=');
+                if (ig == std::string::npos) continue;
+                const std::string n = par.substr(0, ig);
+                const double val = std::atof(par.c_str() + ig + 1);
+                if (n == "cpu") o.limites.cpuLibreMin = val;
+                else if (n == "perdida") o.limites.perdidaMax = val;
+                else if (n == "decodificados") o.limites.decodificadosMin = val;
+                else if (n == "fallidos") o.limites.fallidosMax = val;
+            }
+        } else if (k == "fabricas") o.fabricas = std::max(0, std::atoi(s.c_str()));
+        else if (k == "por-proceso") o.porProceso = std::max(0, std::atoi(s.c_str()));
+        else if (k == "procesos") o.procesos = std::max(0, std::atoi(s.c_str()));
+        else if (k == "vigilar") {
+            if (v.is_array()) {
+                for (const auto& e : v) o.vigilar.push_back(comoTexto(e));
+            } else {
+                for (const auto& e : partir(s, ',')) o.vigilar.push_back(e);
+            }
+        } else if (k == "prometheus") o.prometheus = s;
+        else if (k == "salida") o.salida = s;
+        else if (k == "detalle") o.detalle = siNo(s, true);
+        else if (k == "mostrar") o.mostrar = std::max(0, std::atoi(s.c_str()));
+        else if (k == "silencioso") o.silencioso = siNo(s, true);
+        else if (k == "coordinador") o.coordinador = s;
+        else if (k == "puerto") o.puerto = std::atoi(s.c_str());
+        else if (k == "trabajadores") o.trabajadores = std::max(0, std::atoi(s.c_str()));
+        else if (k == "nombre") o.nombre = s;
+        else if (k == "abierto") o.abierto = siNo(s, true);
+        else {
+            error = "opción desconocida: " + k;
+            return false;
+        }
+        if (k == "durante" && o.duracionS < 0) {
+            error = "duración no válida: " + s;
+            return false;
+        }
+    }
+    if (j.contains("grupos")) {
+        if (!j["grupos"].is_array()) {
+            error = "«grupos» tiene que ser una lista";
+            return false;
+        }
+        o.grupos.clear();
+        for (const auto& gj : j["grupos"]) {
+            Grupo g;
+            if (!aplicarGrupo(gj, g, error)) return false;
+            if (g.nombre.empty()) g.nombre = "grupo" + std::to_string(o.grupos.size() + 1);
+            o.grupos.push_back(g);
+        }
+    }
+    if (!grupoCli.empty()) {
+        // Atajo: hasta tres grupos (publicadores, solo audio, suscriptores) con lo común.
+        const int total = grupoCli.contains("participantes") ? std::atoi(comoTexto(grupoCli["participantes"]).c_str())
+                                                             : (o.grupos.empty() ? 2 : totalParticipantes(o));
+        json comun = json::object();
+        for (const char* k : {"video", "simulcast", "codec", "suscribir", "vista", "calidad"})
+            if (grupoCli.contains(k)) comun[k] = grupoCli[k];
+        const int pub = grupoCli.contains("publicadores") ? leerCantidad(comoTexto(grupoCli["publicadores"]), total)
+                                                          : (grupoCli.contains("solo-audio") ? 0 : total);
+        const int sa = grupoCli.contains("solo-audio") ? leerCantidad(comoTexto(grupoCli["solo-audio"]), total) : 0;
+        const int sus = std::max(0, total - pub - sa);
+        std::vector<Grupo> gs;
+        Grupo base;
+        if (!aplicarGrupo(comun, base, error)) return false;
+        if (grupoCli.contains("audio")) base.audio = siNo(comoTexto(grupoCli["audio"]), true);
+        if (pub > 0) {
+            Grupo g = base;
+            g.nombre = "publicadores";
+            g.cantidad = pub;
+            gs.push_back(g);
+        }
+        if (sa > 0) {
+            Grupo g = base;
+            g.nombre = "solo-audio";
+            g.cantidad = sa;
+            g.video = false;
+            g.audio = true;
+            gs.push_back(g);
+        }
+        if (sus > 0) {
+            Grupo g = base;
+            g.nombre = "suscriptores";
+            g.cantidad = sus;
+            g.video = false;
+            g.audio = false;
+            gs.push_back(g);
+        }
+        o.grupos = gs;
+    }
+    return true;
+}
+
+bool leerOpciones(int argc, char** argv, Opciones& o, std::string& error) {
+    json cli = json::object();
+    std::string perfil;
+    int i = 1;
+    static const std::set<std::string> comandos = {"correr", "coordinar", "trabajar", "sonda", "clave", "token", "ayuda"};
+    if (i < argc && argv[i][0] != '-') {
+        o.comando = argv[i++];
+        if (!comandos.count(o.comando)) {
+            error = "comando desconocido: " + o.comando + " (hinchada ayuda)";
+            return false;
+        }
+        if (o.comando == "clave" && i < argc && argv[i][0] != '-') o.subcomando = argv[i++];
+    }
+    static const std::set<std::string> banderas = {"inseguro", "detalle", "silencioso", "abierto"};
+    for (; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "-h" || a == "--ayuda" || a == "--help") {
+            o.comando = "ayuda";
+            return true;
+        }
+        if (a.rfind("--", 0) != 0) {
+            error = "argumento suelto: " + a;
+            return false;
+        }
+        a = a.substr(2);
+        std::string valor;
+        const std::size_t ig = a.find('=');
+        if (ig != std::string::npos) {
+            valor = a.substr(ig + 1);
+            a = a.substr(0, ig);
+        } else if (banderas.count(a)) {
+            valor = "si";
+        } else if (a == "sin-audio-decodificado") {
+            a = "decodificar-audio";
+            valor = "no";
+        } else if (i + 1 < argc) {
+            valor = argv[++i];
+        } else {
+            error = "falta el valor de --" + a;
+            return false;
+        }
+        if (a == "perfil") {
+            perfil = valor;
+            continue;
+        }
+        // --video con un .y4m es el archivo; --audio con un .wav, también.
+        if (a == "video" && terminaEn(valor, ".y4m")) a = "video-archivo";
+        if (a == "audio" && terminaEn(valor, ".wav")) a = "audio-archivo";
+        if (a == "secreto" || a == "api-secret") {
+            error = "el secreto no va en la línea de comandos: usá una variable de entorno (--secreto-env) "
+                    "o el almacén cifrado (hinchada clave guardar --credencial NOMBRE)";
+            return false;
+        }
+        if (a == "vigilar" && cli.contains("vigilar")) valor = comoTexto(cli["vigilar"]) + "," + valor;
+        cli[a] = valor;
+    }
+    if (!perfil.empty()) {
+        std::ifstream f(perfil);
+        if (!f) {
+            error = "no se pudo abrir el perfil " + perfil;
+            return false;
+        }
+        const json j = json::parse(f, nullptr, false, true);
+        if (j.is_discarded()) {
+            error = "el perfil no es JSON válido: " + perfil;
+            return false;
+        }
+        if (!aplicarPerfil(j, o, error)) return false;
+    }
+    if (!aplicarPerfil(cli, o, error)) return false;
+    if (o.grupos.empty() && (o.comando == "correr" || o.comando == "coordinar")) {
+        Grupo g;
+        g.nombre = "publicadores";
+        g.cantidad = 2;
+        o.grupos.push_back(g);
+    }
+    if (o.modo != "real" && o.modo != "compartido") {
+        error = "modo: «real» o «compartido»";
+        return false;
+    }
+    if (o.servidor != "livekit" && o.servidor != "gateway") {
+        error = "servidor: «livekit» o «gateway»";
+        return false;
+    }
+    if (o.claveCoordinacion.empty())
+        if (const char* c = std::getenv("HINCHADA_CLAVE")) o.claveCoordinacion = c;
+    return true;
+}
+
+json aJson(const Grupo& g) {
+    json j = {{"nombre", g.nombre},       {"cantidad", g.cantidad}, {"audio", g.audio}, {"simulcast", g.simulcast},
+              {"codec", g.codec},         {"suscribir", g.suscribir}, {"calidad", g.calidad}};
+    j["video"] = g.video ? std::to_string(g.ancho) + "x" + std::to_string(g.alto) + "@" + std::to_string(g.fps) : "no";
+    j["vista"] = g.vistaAncho > 0 ? std::to_string(g.vistaAncho) + "x" + std::to_string(g.vistaAlto) : "auto";
+    return j;
+}
+
+json aJson(const Opciones& o) {
+    json gs = json::array();
+    for (const Grupo& g : o.grupos) gs.push_back(aJson(g));
+    char rampa[64];
+    std::snprintf(rampa, sizeof rampa, "%d,%gs", o.rampaPaso, o.rampaCadaS);
+    char lim[128];
+    std::snprintf(lim, sizeof lim, "cpu=%g,perdida=%g,decodificados=%g,fallidos=%g", o.limites.cpuLibreMin,
+                  o.limites.perdidaMax, o.limites.decodificadosMin, o.limites.fallidosMax);
+    // Sin secretos: solo DE DÓNDE sale el secreto, nunca el valor.
+    return {{"servidor", o.servidor},
+            {"url", o.url},
+            {"sala", o.sala},
+            {"api-key", o.apiKey},
+            {"secreto-env", o.secretoEnv},
+            {"credencial", o.credencial},
+            {"camino", o.livekitCamino},
+            {"inseguro", o.tls.inseguro},
+            {"ca", o.tls.cacert},
+            {"token-env", o.tokenEnv},
+            {"modo", o.modo},
+            {"decodificar", o.decodificar},
+            {"decodificar-audio", o.decodificarAudio},
+            {"video-archivo", o.videoArchivo},
+            {"audio-archivo", o.audioArchivo},
+            {"prefijo", o.prefijo},
+            {"durante", std::to_string(o.duracionS) + "s"},
+            {"entrada-cada", std::to_string(o.entradaCadaMs) + "ms"},
+            {"rampa", rampa},
+            {"limite", lim},
+            {"fabricas", o.fabricas},
+            {"por-proceso", o.porProceso},
+            {"vigilar", o.vigilar},
+            {"prometheus", o.prometheus},
+            {"detalle", o.detalle},
+            {"grupos", gs}};
+}
+
+int totalParticipantes(const Opciones& o) {
+    int n = 0;
+    for (const Grupo& g : o.grupos) n += g.cantidad;
+    return n;
+}
+
+std::string carpetaCredenciales(const Opciones& o) {
+    if (!o.credencialesDir.empty()) return o.credencialesDir;
+    return (carpetaPrograma() / "credenciales").string();
+}
+
+bool Secreto::cargar(const Opciones& o, std::string& error) {
+    if (!o.credencial.empty()) {
+        Credenciales cs{std::filesystem::path(carpetaCredenciales(o))};
+        if (!cs.leer(o.credencial, v_, &error) || v_.empty()) {
+            error += " (hinchada clave guardar --credencial " + o.credencial + ")";
+            return false;
+        }
+        while (!v_.empty() && (v_.back() == '\n' || v_.back() == '\r')) v_.pop_back();
+        return true;
+    }
+    if (const char* e = std::getenv(o.secretoEnv.c_str()); e != nullptr && *e) {
+        v_ = e;
+        return true;
+    }
+    error = "falta el secreto de la API: variable de entorno " + o.secretoEnv + " o --credencial NOMBRE";
+    return false;
+}
+
+Secreto::~Secreto() {
+    // Que no quede en la memoria liberada.
+    volatile char* p = v_.data();
+    for (std::size_t i = 0; i < v_.size(); ++i) p[i] = 0;
+}
+
+std::string ayuda() {
+    return R"(hinchada — una hinchada entera entrando a la sala: prueba de carga WebRTC (LiveKit y el gateway de BroadcastAppliance)
+
+USO
+  hinchada [correr] [opciones]          corre la prueba en esta máquina (y reparte en procesos)
+  hinchada coordinar --trabajadores N   reparte entre máquinas: espera N trabajadores
+  hinchada trabajar --coordinador H:P   se suma a un coordinador (otra máquina)
+  hinchada sonda --coordinador H:P      corre en el SERVIDOR: manda su CPU/red/memoria
+  hinchada clave guardar --credencial NOMBRE   guarda el secreto de LiveKit (cifrado; lo lee de la entrada)
+  hinchada clave borrar --credencial NOMBRE
+  hinchada token --api-key K --sala S --nombre ID   imprime un token (para probar a mano)
+
+SERVIDOR
+  --servidor livekit|gateway   (livekit)
+  --url ws://host:7880         LiveKit; para el gateway, https://host:puerto
+  --sala NOMBRE                (carga)
+  --api-key KEY                el secreto: variable LIVEKIT_API_SECRET, --secreto-env VAR o --credencial NOMBRE
+  --camino auto|v1|v0          LiveKit: v1 = una sola conexión (SDK 2.x), v0 = dos (auto prueba v1 y cae a v0)
+  --token-env VAR              gateway: la variable con el token o el PIN del invitado
+  --ca cacert.pem | --inseguro TLS: raíces propias, o no verificar (certificado autofirmado)
+
+PARTICIPANTES
+  --participantes N            total (2)
+  --publicadores N|P%          video+audio (todos)
+  --solo-audio N|P%            solo micrófono
+                               el resto solo mira (suscriptores)
+  --video 720p|360p|WxH@fps|archivo.y4m   (720p)   --audio si|no|archivo.wav
+  --simulcast si|no            (si: capas q/h/f como el SDK oficial)
+  --codec vp8|h264|vp9|av1     (vp8)
+  --suscribir todos|ninguno|N  a quiénes ve cada uno (todos)
+  --vista WxH                  el tamaño que pide de cada video (stream adaptativo; auto = el publicado)
+  --calidad 720p|360p          gateway: la que pide el operador
+  --perfil archivo.json        todo lo anterior y grupos con proporciones (ver la documentación)
+
+ESCALA
+  --modo real|compartido       real: cada uno codifica (CPU realista); compartido: una codificación por capa
+  --decodificar todo|nada|P%   cuánto video recibido se decodifica de verdad (todo)
+  --por-proceso N              participantes por proceso (macOS: 150; libwebrtc usa select() allí)
+  --procesos N                 procesos locales (auto)
+  --fabricas N                 PeerConnectionFactory por proceso (auto)
+  --entrada-cada 100ms         separación entre entradas
+  --rampa PASO,CADA            p. ej. 10,30s: agrega de a 10 cada 30 s hasta el total o el límite
+  --limite cpu=10,perdida=5,decodificados=80,fallidos=5
+
+MEDICIÓN
+  --durante 2m                 cuánto (después de que entraron todos)
+  --vigilar livekit-server,ba-gateway   procesos de esta máquina a medir
+  --prometheus http://host:6789/metrics el /metrics de LiveKit (prometheus_port)
+  --salida CARPETA             informe.html, informe.json y muestras.jsonl (./carga-<fecha>)
+  --detalle                    cada stream en el JSONL
+  --mostrar N                  streams en consola (6)
+  --abierto                    correr: aceptar sondas de otras máquinas en --puerto (7890)
+)";
+}
+
+} // namespace hinchada

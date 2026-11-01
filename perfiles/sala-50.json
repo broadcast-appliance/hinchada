@@ -1,0 +1,7 @@
+{
+  "//": "50 personas en la sala: todos publican 720p con simulcast y ven a todos en mosaico (320x180), como una reunión grande con el SDK por defecto.",
+  "durante": "2m",
+  "grupos": [
+    {"nombre": "todos", "cantidad": 50, "video": "720p", "audio": true, "simulcast": true, "suscribir": "todos", "vista": "320x180"}
+  ]
+}

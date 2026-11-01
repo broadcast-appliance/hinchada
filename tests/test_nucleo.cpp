@@ -1,0 +1,307 @@
+// ============================================================================
+// tests/test_nucleo.cpp — lo que no necesita libwebrtc: protobuf, mensajes de
+// LiveKit, token, WebSocket, opciones, métricas, generadores, credenciales.
+// Devuelve 0 si todo pasa.
+// ============================================================================
+#include "Credenciales.hpp"
+#include "Generadores.hpp"
+#include "Informe.hpp"
+#include "LiveKitProto.hpp"
+#include "Metricas.hpp"
+#include "Opciones.hpp"
+#include "Plataforma.hpp"
+#include "Protobuf.hpp"
+#include "Sistema.hpp"
+#include "Token.hpp"
+#include "Ws.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <string>
+
+using namespace hinchada;
+
+static int fallas = 0;
+#define CHEQUEAR(c)                                                        \
+    do {                                                                   \
+        if (!(c)) {                                                        \
+            std::fprintf(stderr, "FALLA %s:%d: %s\n", __FILE__, __LINE__, #c); \
+            ++fallas;                                                      \
+        }                                                                  \
+    } while (0)
+
+static std::string hex(const std::string& s) {
+    static const char* h = "0123456789abcdef";
+    std::string o;
+    for (unsigned char c : s) {
+        o += h[c >> 4];
+        o += h[c & 15];
+    }
+    return o;
+}
+
+static void protobuf() {
+    pb::Escritor e;
+    e.varint(1, 150);
+    CHEQUEAR(hex(e.datos()) == "089601"); // el ejemplo de la documentación de protobuf
+    pb::Escritor t;
+    t.texto(2, "testing");
+    CHEQUEAR(hex(t.datos()) == "120774657374696e67");
+    pb::Escritor n;
+    n.entero(3, -1);
+    pb::Lector l(n.datos());
+    pb::Campo c;
+    CHEQUEAR(l.siguiente(c) && c.numero == 3 && c.conSigno() == -1);
+    pb::Escritor f;
+    f.flotante(4, 0.5f);
+    pb::Lector lf(f.datos());
+    CHEQUEAR(lf.siguiente(c) && c.tipo == pb::k32 && c.flotante() == 0.5f);
+    // Roto: largo que se pasa.
+    const std::string rotoDatos("\x12\x09hola", 6);
+    pb::Lector roto(rotoDatos);
+    CHEQUEAR(!roto.siguiente(c) && roto.error());
+}
+
+static void livekit() {
+    // Un JoinResponse armado a mano, como lo manda el servidor.
+    pb::Escritor sala;
+    sala.texto(1, "RM_x");
+    sala.texto(2, "carga");
+    pb::Escritor yo;
+    yo.texto(1, "PA_yo");
+    yo.texto(2, "carga-0001");
+    pb::Escritor pista;
+    pista.texto(1, "TR_v");
+    pista.varint(2, lk::kVideo);
+    pb::Escritor capa;
+    capa.varint(1, lk::kAlta);
+    capa.varint(2, 1280);
+    capa.varint(3, 720);
+    capa.texto(7, "f");
+    pista.mensaje(10, capa);
+    pb::Escritor otro;
+    otro.texto(1, "PA_otro");
+    otro.texto(2, "carga-0002");
+    otro.mensaje(4, pista);
+    pb::Escritor ice;
+    ice.texto(1, "stun:1.2.3.4:3478");
+    pb::Escritor info;
+    info.texto(2, "1.13.11");
+    info.varint(3, 16);
+    pb::Escritor j;
+    j.mensaje(1, sala);
+    j.mensaje(2, yo);
+    j.mensaje(3, otro);
+    j.mensaje(5, ice);
+    j.varint(6, 1);
+    j.varint(10, 15);
+    j.varint(11, 5);
+    j.mensaje(12, info);
+    j.varint(99, 7); // un campo nuevo que no conocemos: se saltea
+    pb::Escritor r;
+    r.mensaje(1, j);
+    const lk::Respuesta resp = lk::leerRespuesta(r.datos());
+    CHEQUEAR(resp.tipo == lk::Respuesta::Tipo::Union);
+    CHEQUEAR(resp.union_.sala == "carga" && resp.union_.salaSid == "RM_x");
+    CHEQUEAR(resp.union_.yo.sid == "PA_yo" && resp.union_.yo.identidad == "carga-0001");
+    CHEQUEAR(resp.union_.otros.size() == 1 && resp.union_.otros[0].pistas.size() == 1);
+    CHEQUEAR(resp.union_.otros[0].pistas[0].capas.size() == 1 && resp.union_.otros[0].pistas[0].capas[0].rid == "f");
+    CHEQUEAR(resp.union_.ice.size() == 1 && resp.union_.ice[0].urls[0] == "stun:1.2.3.4:3478");
+    CHEQUEAR(resp.union_.suscriptorPrimario && resp.union_.pingTimeout == 15 && resp.union_.pingIntervalo == 5);
+    CHEQUEAR(resp.union_.versionServidor == "1.13.11" && resp.union_.protocoloServidor == 16);
+
+    // SubscribedQualityUpdate (dynacast): f apagada.
+    pb::Escritor q1, q2, sc, u, rr;
+    q1.varint(1, lk::kBaja);
+    q1.varint(2, 1);
+    q2.varint(1, lk::kAlta);
+    q2.varint(2, 0);
+    sc.texto(1, "vp8");
+    sc.mensaje(2, q1);
+    sc.mensaje(2, q2);
+    u.texto(1, "TR_v");
+    u.mensaje(3, sc);
+    rr.mensaje(14, u);
+    const lk::Respuesta d = lk::leerRespuesta(rr.datos());
+    CHEQUEAR(d.tipo == lk::Respuesta::Tipo::CalidadPedida && d.calidad.pista == "TR_v");
+    CHEQUEAR(d.calidad.porCodec.size() == 1 && d.calidad.porCodec[0].calidades.size() == 2);
+    CHEQUEAR(d.calidad.porCodec[0].calidades[0].habilitada && !d.calidad.porCodec[0].calidades[1].habilitada);
+
+    // Un AddTrackRequest se lee como lo escribimos.
+    lk::PedidoPista p;
+    p.cid = "cid1";
+    p.tipo = lk::kVideo;
+    p.ancho = 1280;
+    p.alto = 720;
+    p.codec = "vp8";
+    p.capas = {{lk::kBaja, 320, 180, 160000, 0, 0, "q"}, {lk::kAlta, 1280, 720, 1700000, 0, 0, "f"}};
+    const std::string add = lk::pedidoAgregarPista(p);
+    pb::Campo c;
+    pb::Lector la(add);
+    CHEQUEAR(la.siguiente(c) && c.numero == 4);
+    int capas = 0, codecs = 0;
+    pb::Lector lb(c.bytes);
+    while (lb.siguiente(c)) {
+        if (c.numero == 9) ++capas;
+        if (c.numero == 10) ++codecs;
+    }
+    CHEQUEAR(capas == 2 && codecs == 1);
+    CHEQUEAR(lk::calidadDeRid("q") == lk::kBaja && lk::calidadDeRid("h") == lk::kMedia && lk::calidadDeRid("f") == lk::kAlta);
+
+    // Candidatos.
+    std::string cand, mid;
+    int idx = -1;
+    CHEQUEAR(lk::candidatoDeJson(lk::candidatoAJson("candidate:1 1 udp 1 1.2.3.4 5 typ host", "0", 0), cand, mid, idx));
+    CHEQUEAR(cand.rfind("candidate:1", 0) == 0 && mid == "0" && idx == 0);
+    // La unión por /rtc/v1 va en base64url con relleno escapado.
+    lk::PedidoUnion pu;
+    pu.version = "x";
+    const std::string jr = lk::joinRequestBase64(pu);
+    CHEQUEAR(jr.find('=') == std::string::npos && jr.find('+') == std::string::npos);
+}
+
+static void token() {
+    CHEQUEAR(base64("", false, true).empty());
+    CHEQUEAR(base64("f", false, true) == "Zg==");
+    CHEQUEAR(base64("fo", false, true) == "Zm8=");
+    CHEQUEAR(base64("foo", false, true) == "Zm9v");
+    CHEQUEAR(base64("\xfb\xff", true, false) == "-_8");
+    CHEQUEAR(codificarUrl("a=b/c") == "a%3Db%2Fc");
+    // Un JWT de LiveKit verificado contra el de la referencia (HS256 de "secreto").
+    Permisos per;
+    per.sala = "carga";
+    const std::string t = tokenLiveKit("devkey", "secret", "id1", "id1", per, 3600, 1700000000);
+    CHEQUEAR(std::count(t.begin(), t.end(), '.') == 2);
+    CHEQUEAR(t.rfind("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.", 0) == 0);
+    // Determinista: misma entrada, mismo token.
+    CHEQUEAR(t == tokenLiveKit("devkey", "secret", "id1", "id1", per, 3600, 1700000000));
+    CHEQUEAR(t != tokenLiveKit("devkey", "otro", "id1", "id1", per, 3600, 1700000000));
+}
+
+static void ws() {
+    Url u;
+    CHEQUEAR(leerUrl("wss://lk.ejemplo.com/rtc/v1?x=1", u) && u.tls && u.host == "lk.ejemplo.com" && u.puerto == "443" &&
+             u.ruta == "/rtc/v1?x=1");
+    CHEQUEAR(leerUrl("ws://127.0.0.1:7880", u) && !u.tls && u.puerto == "7880" && u.ruta == "/");
+    CHEQUEAR(!leerUrl("ftp://x", u));
+    // Un cuadro de cliente enmascarado se desenmascara bien (como si lo leyera el servidor).
+    const std::string m = cuadroWs(0x2, std::string(300, 'a'), 0x01020304);
+    int op = 0;
+    bool fin = false;
+    std::string datos;
+    CHEQUEAR(leerCuadroWs(m, op, fin, datos) == static_cast<long>(m.size()) && op == 2 && fin && datos == std::string(300, 'a'));
+    CHEQUEAR(leerCuadroWs(m.substr(0, 3), op, fin, datos) == 0);
+}
+
+static void opciones() {
+    int w = 0, h = 0, fps = 0;
+    CHEQUEAR(leerResolucion("720p", w, h, fps) && w == 1280 && h == 720 && fps == 30);
+    CHEQUEAR(leerResolucion("640x360@15", w, h, fps) && w == 640 && h == 360 && fps == 15);
+    CHEQUEAR(std::fabs(leerDuracion("2m") - 120) < 1e-9 && std::fabs(leerDuracion("500ms") - 0.5) < 1e-9);
+    CHEQUEAR(leerDuracion("x") < 0);
+    CHEQUEAR(leerCantidad("25%", 40) == 10 && leerCantidad("7", 40) == 7);
+    const char* argv[] = {"hinchada", "--participantes", "10", "--publicadores", "30%", "--solo-audio", "2",
+                          "--vista", "320x180", "--durante", "90s", "--vigilar", "livekit-server", "--vigilar", "ba-gateway"};
+    Opciones o;
+    std::string err;
+    CHEQUEAR(leerOpciones(15, const_cast<char**>(argv), o, err));
+    CHEQUEAR(o.grupos.size() == 3 && totalParticipantes(o) == 10);
+    CHEQUEAR(o.grupos[0].cantidad == 3 && o.grupos[0].video && o.grupos[1].cantidad == 2 && !o.grupos[1].video);
+    CHEQUEAR(o.grupos[2].cantidad == 5 && o.grupos[2].vistaAncho == 320);
+    CHEQUEAR(std::fabs(o.duracionS - 90) < 1e-9 && o.vigilar.size() == 2);
+    // El secreto no se acepta por línea de comandos.
+    const char* malo[] = {"hinchada", "--secreto", "x"};
+    Opciones o2;
+    CHEQUEAR(!leerOpciones(3, const_cast<char**>(malo), o2, err));
+}
+
+static void metricas() {
+    MuestraParticipante a;
+    a.estado = "conectado";
+    a.subidaKbps = 1000;
+    a.rttMs = 10;
+    StreamSalida s;
+    s.tipo = "video";
+    s.rid = "f";
+    s.activo = false;
+    s.kbps = 0;
+    a.salidas.push_back(s);
+    s.rid = "q";
+    s.activo = true;
+    s.kbps = 150;
+    a.salidas.push_back(s);
+    StreamEntrada e;
+    e.tipo = "audio";
+    e.paquetes = 90;
+    e.perdidos = 10;
+    e.nivelDb = -20;
+    a.entradas.push_back(e);
+    Totales t;
+    t.sumar(a);
+    CHEQUEAR(t.conectados == 1 && t.capas[2] == 0 && t.capas[0] == 1 && t.capasTotal[2] == 1);
+    CHEQUEAR(std::fabs(t.perdidaPct() - 10) < 1e-9 && std::fabs(t.nivelMedio() + 20) < 1e-9);
+    Totales u;
+    u.sumar(t);
+    u.sumar(t);
+    CHEQUEAR(u.conectados == 2 && std::fabs(u.subidaKbps - 2000) < 1e-9 && std::fabs(u.rttMedio() - 10) < 1e-9);
+    // Ida y vuelta por JSON (lo que viaja del trabajador al coordinador).
+    const Totales v = totalesDeJson(aJson(u));
+    CHEQUEAR(v.conectados == 2 && v.capas[0] == 2);
+    const MuestraParticipante b = participanteDeJson(aJson(a, true));
+    CHEQUEAR(b.salidas.size() == 2 && b.entradas.size() == 1 && b.salidas[0].rid == "f");
+    CHEQUEAR(std::fabs(percentil({1, 2, 3, 4, 5}, 50) - 3) < 1e-9 && percentil({-1}, 50) < 0);
+}
+
+static void generadores() {
+    GeneradorVideo g(320, 180);
+    CuadroI420 c;
+    g.cuadro(0, c);
+    CHEQUEAR(c.ancho == 320 && c.alto == 180 && c.y.size() == 320u * 180u && c.u.size() == 160u * 90u);
+    CuadroI420 d;
+    g.cuadro(1, d);
+    CHEQUEAR(c.y != d.y); // se mueve
+    GeneradorAudio a;
+    std::int16_t m[GeneradorAudio::kMuestras10ms];
+    a.siguiente(m);
+    const double nivel = nivelDbfs(m, GeneradorAudio::kMuestras10ms);
+    CHEQUEAR(nivel > -26 && nivel < -16);
+}
+
+static void credenciales() {
+    const auto dir = std::filesystem::temp_directory_path() / ("hinchada-test-" + std::to_string(std::rand()));
+    Credenciales c(dir);
+    std::string out, err;
+    CHEQUEAR(!c.leer("lk", out));
+    CHEQUEAR(c.guardar("lk", "s3cr3t0", &err));
+    CHEQUEAR(c.leer("lk", out, &err) && out == "s3cr3t0");
+    // En disco no está en claro.
+    std::string crudo;
+    CHEQUEAR(leerArchivo(dir / "lk.cred", crudo) && crudo.find("s3cr3t0") == std::string::npos);
+    // Renombrado no descifra.
+    std::filesystem::copy_file(dir / "lk.cred", dir / "otro.cred");
+    CHEQUEAR(!c.leer("otro", out));
+    CHEQUEAR(!Credenciales::nombreValido("../x") && Credenciales::nombreValido("livekit-propio"));
+    std::filesystem::remove_all(dir);
+}
+
+static void sistema() {
+    Sistema s({}, "probador");
+    s.medir();
+    MuestraSistema m = s.medir();
+    CHEQUEAR(m.nucleos > 0 && m.ramTotalMb > 0 && !m.procesos.empty() && m.procesos[0].rssMb > 0);
+}
+
+int main() {
+    protobuf();
+    livekit();
+    token();
+    ws();
+    opciones();
+    metricas();
+    generadores();
+    credenciales();
+    sistema();
+    if (fallas == 0) std::printf("test_nucleo: todo bien\n");
+    return fallas == 0 ? 0 : 1;
+}
