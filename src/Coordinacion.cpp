@@ -402,6 +402,8 @@ struct Director::Impl {
             Permisos p;
             p.sala = o.sala;
             a.token = tokenLiveKit(o.apiKey, secreto, a.identidad, a.identidad, p, 12 * 3600);
+        } else if (o.servidor == "gateway") {
+            a.token = secreto; // el PIN de la sala: cada uno pide su token de un solo uso
         }
         return a;
     }

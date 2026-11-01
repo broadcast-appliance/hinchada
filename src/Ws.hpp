@@ -69,6 +69,10 @@ class RedWs {
 bool httpGet(const std::string& url, const OpcionesTls& tls, int timeoutMs, std::string& cuerpo, std::string& error,
              const std::string& autorizacion = {});
 
+/// Un pedido HTTP(S) con cuerpo JSON (vacío: sin cuerpo). Igual que httpGet.
+bool httpPedir(const std::string& metodo, const std::string& url, const std::string& json, const OpcionesTls& tls,
+               int timeoutMs, std::string& cuerpo, std::string& error, const std::string& autorizacion = {});
+
 /// Un cuadro WebSocket de cliente (enmascarado). Público para los tests.
 std::string cuadroWs(int opcode, const std::string& datos, std::uint32_t mascara);
 

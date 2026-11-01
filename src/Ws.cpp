@@ -659,6 +659,11 @@ int RedWs::abiertas() const { return d_->abiertas.load(); }
 
 bool httpGet(const std::string& url, const OpcionesTls& tls, int timeoutMs, std::string& cuerpo, std::string& error,
              const std::string& autorizacion) {
+    return httpPedir("GET", url, {}, tls, timeoutMs, cuerpo, error, autorizacion);
+}
+
+bool httpPedir(const std::string& metodo, const std::string& url, const std::string& json, const OpcionesTls& tls,
+               int timeoutMs, std::string& cuerpo, std::string& error, const std::string& autorizacion) {
     Url u;
     if (!leerUrl(url, u)) {
         error = "URL no válida";
@@ -666,10 +671,12 @@ bool httpGet(const std::string& url, const OpcionesTls& tls, int timeoutMs, std:
     }
     Socket s;
     if (!s.abrir(u, tls, timeoutMs, error)) return false;
-    std::string pedido = "GET " + u.ruta + " HTTP/1.1\r\nHost: " + u.host + ":" + u.puerto +
+    std::string pedido = metodo + " " + u.ruta + " HTTP/1.1\r\nHost: " + u.host + ":" + u.puerto +
                          "\r\nConnection: close\r\nUser-Agent: hinchada\r\n";
     if (!autorizacion.empty()) pedido += "Authorization: " + autorizacion + "\r\n";
-    pedido += "\r\n";
+    if (!json.empty())
+        pedido += "Content-Type: application/json\r\nContent-Length: " + std::to_string(json.size()) + "\r\n";
+    pedido += "\r\n" + json;
     if (!s.escribirTodo(pedido)) {
         error = "no se pudo mandar el pedido";
         return false;

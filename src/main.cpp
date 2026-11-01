@@ -153,15 +153,14 @@ int main(int argc, char** argv) {
         return 2;
     }
     Secreto secreto;
-    if (o.servidor == "livekit") {
-        if (o.apiKey.empty()) {
-            std::fprintf(stderr, "hinchada: falta --api-key\n");
-            return 2;
-        }
-        if (!secreto.cargar(o, err)) {
-            std::fprintf(stderr, "hinchada: %s\n", err.c_str());
-            return 2;
-        }
+    if (o.servidor == "gateway" && o.secretoEnv == "LIVEKIT_API_SECRET") o.secretoEnv = "HINCHADA_PIN";
+    if (o.servidor == "livekit" && o.apiKey.empty()) {
+        std::fprintf(stderr, "hinchada: falta --api-key\n");
+        return 2;
+    }
+    if (!secreto.cargar(o, err)) {
+        std::fprintf(stderr, "hinchada: %s\n", err.c_str());
+        return 2;
     }
     if (o.salida.empty()) o.salida = carpetaPorDefecto();
     const int total = totalParticipantes(o);

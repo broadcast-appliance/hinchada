@@ -473,7 +473,8 @@ SERVIDOR
   --sala NOMBRE                (carga)
   --api-key KEY                el secreto: variable LIVEKIT_API_SECRET, --secreto-env VAR o --credencial NOMBRE
   --camino auto|v1|v0          LiveKit: v1 = una sola conexión (SDK 2.x), v0 = dos (auto prueba v1 y cae a v0)
-  --token-env VAR              gateway: la variable con el token o el PIN del invitado
+  gateway: --url https://host:puerto; el PIN de la sala en HINCHADA_PIN (o --secreto-env VAR,
+           o --credencial NOMBRE); --sala si no es la de la sala por defecto
   --ca cacert.pem | --inseguro TLS: raíces propias, o no verificar (certificado autofirmado)
 
 PARTICIPANTES
