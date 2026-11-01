@@ -10,6 +10,7 @@
 #include "Coordinacion.hpp"
 #include "Opciones.hpp"
 #include "Rtc.hpp"
+#include "Simulcast.hpp"
 #include "Ws.hpp"
 
 #include "api/jsep.h"
@@ -127,15 +128,5 @@ class Participante : public std::enable_shared_from_this<Participante> {
 
 std::shared_ptr<Participante> crearLiveKit(Contexto& c, Asignado a, Grupo g, Fabrica& f);
 std::shared_ptr<Participante> crearGateway(Contexto& c, Asignado a, Grupo g, Fabrica& f);
-
-/// Las capas de simulcast como el SDK de JavaScript (publishUtils.ts, computeVideoEncodings):
-/// para 16:9, q = 320×180 a 160 kbps y 20 fps, h = 640×360 a 450 kbps y 20 fps, y f = el
-/// tamaño publicado con el bitrate de su preset (720p: 1,7 Mbps a 30 fps).
-struct CapaPublicada {
-    std::string rid;
-    int ancho = 0, alto = 0, bps = 0, fps = 0;
-    double escala = 1;
-};
-std::vector<CapaPublicada> capasComoElSdk(int ancho, int alto, int fps, bool simulcast, const std::string& codec);
 
 } // namespace hinchada

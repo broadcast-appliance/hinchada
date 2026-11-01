@@ -11,6 +11,7 @@
 #include "Opciones.hpp"
 #include "Plataforma.hpp"
 #include "Protobuf.hpp"
+#include "Simulcast.hpp"
 #include "Sistema.hpp"
 #include "Token.hpp"
 #include "Ws.hpp"
@@ -285,6 +286,24 @@ static void credenciales() {
     std::filesystem::remove_all(dir);
 }
 
+static void simulcast() {
+    // 720p como el SDK de JavaScript: q 320x180 160k 20 fps, h 640x360 450k 20 fps, f 1280x720 1,7M 30 fps.
+    auto c = capasComoElSdk(1280, 720, 30, true, "vp8");
+    CHEQUEAR(c.size() == 3);
+    CHEQUEAR(c[0].rid == "q" && c[0].ancho == 320 && c[0].alto == 180 && c[0].bps == 160000 && c[0].fps == 20 && c[0].escala == 4);
+    CHEQUEAR(c[1].rid == "h" && c[1].ancho == 640 && c[1].bps == 450000 && c[1].fps == 20 && c[1].escala == 2);
+    CHEQUEAR(c[2].rid == "f" && c[2].ancho == 1280 && c[2].bps == 1700000 && c[2].fps == 30);
+    // 360p: dos capas (q y la original como «h»).
+    c = capasComoElSdk(640, 360, 30, true, "vp8");
+    CHEQUEAR(c.size() == 2 && c[0].rid == "q" && c[1].rid == "h" && c[1].bps == 450000 && c[1].fps == 20);
+    // VP9 baja el bitrate (×0,85) y sin simulcast hay una sola.
+    c = capasComoElSdk(1280, 720, 30, false, "vp9");
+    CHEQUEAR(c.size() == 1 && c[0].rid.empty() && c[0].bps == 1445000);
+    // 4:3.
+    c = capasComoElSdk(960, 720, 30, true, "vp8");
+    CHEQUEAR(c.size() == 3 && c[0].ancho == 240 && c[2].bps == 1300000);
+}
+
 static void sistema() {
     Sistema s({}, "probador");
     s.medir();
@@ -301,6 +320,7 @@ int main() {
     metricas();
     generadores();
     credenciales();
+    simulcast();
     sistema();
     if (fallas == 0) std::printf("test_nucleo: todo bien\n");
     return fallas == 0 ? 0 : 1;

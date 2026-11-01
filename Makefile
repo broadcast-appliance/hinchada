@@ -66,7 +66,7 @@ JSON_SHA       := 0d8ef5af7f9794e3263480193c491549b2ba6cc74bb018906202ada498a794
 CACERT_URL     := https://curl.se/ca/cacert-2026-08-13.pem
 CACERT_SHA     := f66dff1bdf8f96060b8177976f8b7d9254bc89bc4db933d769f7384d28480bc9
 
-.PHONY: all deps deps-webrtc deps-mbedtls deps-json deps-cacert configurar compilar pruebas paquete limpiar ayuda
+.PHONY: all deps deps-webrtc deps-mbedtls deps-json deps-cacert configurar compilar pruebas paquete limpiar ayuda windows
 
 all: compilar
 
@@ -144,7 +144,7 @@ deps-cacert:
 	  && mv "$$a.part" "$$a" || { echo "[deps] ERROR cacert" >&2; rm -f "$$a.part"; exit 1; }; fi
 
 configurar:
-	@test -f "$(BUILD)/build.ninja" || cmake -S . -B "$(BUILD)" -G Ninja -DCMAKE_BUILD_TYPE=Release
+	@test -f "$(BUILD)/build.ninja" || cmake -S . -B "$(BUILD)" -G Ninja -DCMAKE_BUILD_TYPE=Release -Wno-dev
 
 compilar: configurar
 	cmake --build "$(BUILD)" -j$(JOBS)
@@ -166,5 +166,18 @@ else
 	@echo "dist/$(PAQUETE).tar.gz"
 endif
 
+# Windows x64 desde Linux (o desde Docker: tools/compilar-windows-docker.sh): clang-cl +
+# lld-link con el CRT/SDK de Microsoft en extern/msvc (tools/win-toolchain.sh).
+windows:
+	tools/win-toolchain.sh
+	$(MAKE) deps SO=windows
+	@test -f build-windows/build.ninja || cmake -S . -B build-windows -G Ninja -DCMAKE_BUILD_TYPE=Release \
+	    -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/windows-clang-cl.cmake -DBUILD_TESTING=OFF
+	cmake --build build-windows -j$(JOBS)
+	rm -rf dist/hinchada-windows-x86_64 && mkdir -p dist/hinchada-windows-x86_64
+	cmake --install build-windows --prefix dist/hinchada-windows-x86_64
+	@echo "$(VERSION)" > dist/hinchada-windows-x86_64/VERSION
+	cd dist && rm -f hinchada-windows-x86_64.zip && (command -v zip >/dev/null && zip -qr hinchada-windows-x86_64.zip hinchada-windows-x86_64 || tar czf hinchada-windows-x86_64.tar.gz hinchada-windows-x86_64)
+
 limpiar:
-	rm -rf "$(BUILD)" dist
+	rm -rf "$(BUILD)" build-windows dist

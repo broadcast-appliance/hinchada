@@ -93,7 +93,8 @@ find_package(Threads REQUIRED)
 # --- El núcleo: todo lo que no toca libwebrtc (se prueba solo) ----------------------
 add_library(hinchada_nucleo STATIC
     src/Credenciales.cpp src/Generadores.cpp src/Informe.cpp src/LiveKitProto.cpp src/Metricas.cpp
-    src/Opciones.cpp src/Plataforma.cpp src/Protobuf.cpp src/Coordinacion.cpp src/Sistema.cpp src/Token.cpp src/Ws.cpp)
+    src/Opciones.cpp src/Plataforma.cpp src/Protobuf.cpp src/Coordinacion.cpp src/Simulcast.cpp src/Sistema.cpp
+    src/Token.cpp src/Ws.cpp)
 target_include_directories(hinchada_nucleo PUBLIC src)
 target_link_libraries(hinchada_nucleo PUBLIC nlohmann_json mbedtls mbedx509 mbedcrypto Threads::Threads)
 if(WIN32)
