@@ -1,0 +1,11 @@
+{
+  "//": "300 en la sala: 10 oradores con cámara (720p, simulcast) y 290 que los miran a todos en mosaico chico. Modo compartido: una sola codificación por capa para los 10 oradores.",
+  "modo": "compartido",
+  "decodificar": "10",
+  "durante": "2m",
+  "entrada-cada": "50ms",
+  "grupos": [
+    {"nombre": "oradores", "cantidad": 10, "video": "720p", "audio": true, "suscribir": "ninguno"},
+    {"nombre": "publico", "cantidad": 290, "video": "no", "audio": false, "suscribir": "todos", "vista": "320x180"}
+  ]
+}

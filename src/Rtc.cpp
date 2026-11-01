@@ -3,6 +3,8 @@
 // ============================================================================
 #include "Rtc.hpp"
 
+#include "api/audio/audio_frame.h"
+#include "api/audio/audio_mixer.h"
 #include "api/audio_codecs/audio_encoder.h"
 #include "api/audio_codecs/audio_encoder_factory.h"
 #include "api/audio_codecs/builtin_audio_decoder_factory.h"
@@ -129,6 +131,44 @@ class AdmMudo : public webrtc::webrtc_impl::AudioDeviceModuleDefault<webrtc::Aud
     std::thread hilo_;
 };
 
+/// Reparto parejo: de cada 100, `pct` son «sí» (el n-ésimo de la serie).
+bool tocaReal(std::uint64_t n, double pct) {
+    return pct >= 100 || (pct > 0 && std::floor((n + 1) * pct / 100.0) > std::floor(n * pct / 100.0));
+}
+
+/// El mezclador del módulo de audio: el de libwebrtc saca audio de TODAS las pistas
+/// recibidas cada 10 ms en un solo hilo (decodifica cada una con NetEq) y con cientos
+/// de pistas no llega. Este decodifica el % pedido (--decodificar) y no mezcla nada:
+/// lo decodificado solo se mide (nivel, ocultamiento en getStats).
+class MezcladorMuestreo : public webrtc::AudioMixer {
+   public:
+    explicit MezcladorMuestreo(double pct) : pct_(pct) {}
+    bool AddSource(Source* s) override {
+        std::lock_guard<std::mutex> l(mu_);
+        fuentes_.emplace_back(s, tocaReal(agregadas_++, pct_));
+        return true;
+    }
+    void RemoveSource(Source* s) override {
+        std::lock_guard<std::mutex> l(mu_);
+        fuentes_.erase(std::remove_if(fuentes_.begin(), fuentes_.end(), [s](const auto& f) { return f.first == s; }),
+                       fuentes_.end());
+    }
+    void Mix(size_t canales, webrtc::AudioFrame* salida) override {
+        std::lock_guard<std::mutex> l(mu_);
+        for (auto& [s, real] : fuentes_)
+            if (real) s->GetAudioFrameWithInfo(48000, &tmp_);
+        salida->UpdateFrame(0, nullptr, 480, 48000, webrtc::AudioFrame::kNormalSpeech, webrtc::AudioFrame::kVadUnknown,
+                            canales);
+    }
+
+   private:
+    double pct_;
+    std::mutex mu_;
+    std::vector<std::pair<Source*, bool>> fuentes_;
+    std::uint64_t agregadas_ = 0;
+    webrtc::AudioFrame tmp_;
+};
+
 // --- Codificadores y decodificadores --------------------------------------------------
 
 /// Modo real: los del sistema dentro del adaptador de simulcast (como Chrome: si
@@ -165,9 +205,7 @@ class FabricaDecodificadores : public webrtc::VideoDecoderFactory {
     std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override { return interna_->GetSupportedFormats(); }
     std::unique_ptr<webrtc::VideoDecoder> CreateVideoDecoder(const webrtc::SdpVideoFormat& f) override {
         // Reparto parejo: de cada 100 creados, `pct` son reales.
-        const auto n = creados_.fetch_add(1);
-        const bool real = pct_ >= 100 || std::floor((n + 1) * pct_ / 100.0) > std::floor(n * pct_ / 100.0);
-        if (real) return interna_->CreateVideoDecoder(f);
+        if (tocaReal(creados_.fetch_add(1), pct_)) return interna_->CreateVideoDecoder(f);
         return std::make_unique<DecodificadorNulo>();
     }
 
@@ -529,7 +567,7 @@ struct Central::Impl : std::enable_shared_from_this<Central::Impl> {
         void pedirClave() {
             const std::int64_t ahora = rtc::TimeMillis();
             std::lock_guard<std::mutex> l(mu);
-            if (ahora - ultimaClaveMs < 300) return; // muchos pedidos juntos: un solo keyframe
+            if (ahora - ultimaClaveMs < 1000) return; // muchos pedidos juntos (cada suscriptor nuevo pide uno): uno por segundo
             ultimaClaveMs = ahora;
             pideClave = true;
         }
@@ -617,7 +655,7 @@ struct Central::Impl : std::enable_shared_from_this<Central::Impl> {
                 audios.erase(clave);
                 return nullptr;
             }
-            a->enc->OnReceivedUplinkBandwidth(48000, absl::nullopt);
+            a->enc->OnReceivedTargetAudioBitrate(48000); // AudioPresets.music del SDK
         }
         return a;
     }
@@ -871,7 +909,8 @@ Fabrica::Fabrica(int indice, const AjustesRtc& a, Central* central) : indice_(in
     pcf_ = webrtc::CreatePeerConnectionFactory(red_.get(), trabajo_.get(), senal_.get(), adm, codifAudio,
                                                webrtc::CreateBuiltinAudioDecoderFactory(), std::move(codif),
                                                std::make_unique<FabricaDecodificadores>(a.decodificarPct),
-                                               nullptr /* mezclador por defecto */, nullptr /* sin procesamiento de audio */);
+                                               rtc::make_ref_counted<MezcladorMuestreo>(a.decodificarAudio ? a.decodificarPct : 0),
+                                               nullptr /* sin procesamiento de audio */);
 }
 
 Fabrica::~Fabrica() {

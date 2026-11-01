@@ -5,11 +5,22 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <set>
 #include <thread>
 
 namespace hinchada {
 
+int fabricasAuto(int participantes) { return Carga::fabricasPara(participantes); }
+
 Carga::Carga(bool medirSistema) : medirSistema_(medirSistema) {}
+
+int Carga::fabricasPara(int participantes) {
+    // Cada fábrica tiene un hilo de red, uno de trabajo (todo lo recibido pasa por ahí:
+    // con «todos ven a todos» son decenas de miles de paquetes por segundo) y uno de
+    // señalización: de a ~10 participantes por fábrica, entre 4 y 16.
+    const int nucleos = static_cast<int>(std::max(2u, std::thread::hardware_concurrency()));
+    return std::clamp((participantes + 9) / 10, std::min(4, nucleos / 2), 16);
+}
 
 Carga::~Carga() { terminar(); }
 
@@ -25,8 +36,7 @@ bool Carga::preparar(const Opciones& o, std::string& error) {
     a.compartido = ctx_.compartido;
     a.decodificarPct = o.decodificar;
     a.decodificarAudio = o.decodificarAudio;
-    const int nucleos = static_cast<int>(std::max(2u, std::thread::hardware_concurrency()));
-    const int n = o.fabricas > 0 ? o.fabricas : std::clamp(nucleos / 2, 1, 4);
+    const int n = o.fabricas > 0 ? o.fabricas : fabricasPara(10);
     for (int i = 0; i < n; ++i) {
         fabricas_.push_back(std::make_unique<Fabrica>(i, a, central_.get()));
         if (!fabricas_.back()->ok()) {
@@ -76,7 +86,15 @@ MuestraTrabajador Carga::medir() {
         std::vector<MuestraParticipante> listas;
     };
     auto j = std::make_shared<Junta>();
-    for (auto& p : ps)
+    // getStats es caro (cientos de transceptores por conexión): con muchos participantes
+    // por proceso, a cada uno se le mide cada «cada» segundos (de a tandas, rotando) y en
+    // el medio cuenta su última muestra. Las tasas usan el tiempo real entre lecturas.
+    const std::size_t cada = std::max<std::size_t>(1, (ps.size() + 29) / 30);
+    ++ronda_;
+    std::vector<std::shared_ptr<Participante>> aMedir;
+    for (std::size_t i = 0; i < ps.size(); ++i)
+        if (i % cada == ronda_ % cada) aMedir.push_back(ps[i]);
+    for (auto& p : aMedir)
         p->medir([j](MuestraParticipante m) {
             std::lock_guard<std::mutex> l(j->mu);
             j->listas.push_back(std::move(m));
@@ -84,13 +102,28 @@ MuestraTrabajador Carga::medir() {
         });
     {
         std::unique_lock<std::mutex> l(j->mu);
-        j->cv.wait_for(l, std::chrono::milliseconds(800), [&] { return j->listas.size() >= ps.size(); });
+        j->cv.wait_for(l, std::chrono::milliseconds(800), [&] { return j->listas.size() >= aMedir.size(); });
         mt.participantes = j->listas;
     }
-    // Los que no contestaron a tiempo (hilo de señalización muy cargado) cuentan igual.
-    for (std::size_t i = mt.participantes.size(); i < ps.size(); ++i) {
+    // Los que no contestaron a tiempo (su hilo de señalización está muy cargado):
+    // cuentan con su última muestra (marcada), no como si no existieran.
+    std::set<std::string> llegaron, pedidos;
+    for (const auto& p : aMedir) pedidos.insert(p->identidad());
+    for (const auto& m : mt.participantes) {
+        llegaron.insert(m.identidad);
+        ultimas_[m.identidad] = m;
+    }
+    for (const auto& p : ps) {
+        if (llegaron.count(p->identidad())) continue;
         MuestraParticipante m;
-        m.estado = "sin-respuesta";
+        const auto it = ultimas_.find(p->identidad());
+        if (it != ultimas_.end()) m = it->second;
+        m.identidad = p->identidad();
+        if (m.estado.empty()) m.estado = "sin-respuesta";
+        if (pedidos.count(p->identidad())) {
+            m.error = "sin muestra a tiempo (hilo de señalización saturado)";
+            ++mt.totales.sinRespuesta;
+        }
         mt.participantes.push_back(m);
     }
     for (const auto& m : mt.participantes) mt.totales.sumar(m);
@@ -103,6 +136,13 @@ MuestraTrabajador Carga::medir() {
         senalEntrada_ = e;
         senalSalida_ = s;
         tSenal_ = ahora;
+    }
+    // Lo recibido y descartado sin decodificar (--decodificar < 100) no sale en getStats
+    // como cuadros: se cuenta en el decodificador nulo y se suma a los recibidos.
+    {
+        const std::uint64_t d = Fabrica::descartados();
+        if (dt > 0.1 && d >= descartados_) mt.totales.fpsRecibidos += static_cast<double>(d - descartados_) / dt;
+        descartados_ = d;
     }
     if (sistema_) mt.sistema = sistema_->medir();
     return mt;

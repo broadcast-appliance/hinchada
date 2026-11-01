@@ -12,6 +12,7 @@
 #include "Participantes.hpp"
 #include "Sistema.hpp"
 
+#include <map>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -27,6 +28,8 @@ class Carga : public Motor {
     void agregar(const std::vector<Asignado>& a) override;
     MuestraTrabajador medir() override;
     void terminar() override;
+    /// Cuántas PeerConnectionFactory conviene para `participantes` en este proceso.
+    static int fabricasPara(int participantes);
 
    private:
     Contexto ctx_;
@@ -38,9 +41,11 @@ class Carga : public Motor {
     std::vector<std::unique_ptr<Fabrica>> fabricas_;
     std::mutex mu_;
     std::vector<std::shared_ptr<Participante>> participantes_;
-    std::uint64_t senalEntrada_ = 0, senalSalida_ = 0;
+    std::uint64_t senalEntrada_ = 0, senalSalida_ = 0, descartados_ = 0;
     std::chrono::steady_clock::time_point tSenal_{};
     bool terminado_ = false;
+    std::map<std::string, MuestraParticipante> ultimas_;
+    std::size_t ronda_ = 0;
 };
 
 } // namespace hinchada

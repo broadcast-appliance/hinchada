@@ -26,7 +26,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Totales, objetivo, conectados, c
                                                 fpsDecodificados, paquetesRecibidos, paquetesPerdidos, rttSuma, rttN,
                                                 rttMax, jitterSuma, jitterN, congelamientos, nivelSuma, nivelN,
                                                 ocultamientoSuma, dynacast, limitadosCpu, limitadosRed,
-                                                senalEntradaKbps, senalSalidaKbps, unionMsSuma, unionN)
+                                                senalEntradaKbps, senalSalidaKbps, unionMsSuma, unionN, sinRespuesta)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(ProcesoVigilado, nombre, pid, cpuPct, nucleos, rssMb)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Interfaz, nombre, entradaMbps, salidaMbps)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(MuestraSistema, maquina, rol, nucleos, cpuPct, ramUsadaMb, ramTotalMb,
@@ -35,7 +35,9 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(MuestraSistema, maquina, rol, nu
 void Totales::sumar(const MuestraParticipante& m) {
     ++objetivo;
     if (m.estado == "conectado") ++conectados;
-    else if (m.estado == "conectando" || m.estado == "reconectando") ++conectando;
+    else if (m.estado == "conectando" || m.estado == "reconectando" || m.estado == "esperando" ||
+             m.estado == "sin-respuesta")
+        ++conectando;
     else if (m.estado == "caido") ++caidos;
     else if (m.estado == "fallido") ++fallidos;
     reconexiones += m.reconexiones;
@@ -141,6 +143,7 @@ void Totales::sumar(const Totales& o) {
     senalSalidaKbps += o.senalSalidaKbps;
     unionMsSuma += o.unionMsSuma;
     unionN += o.unionN;
+    sinRespuesta += o.sinRespuesta;
 }
 
 nlohmann::json aJson(const StreamSalida& s) { return s; }

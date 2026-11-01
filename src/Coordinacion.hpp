@@ -93,6 +93,9 @@ class Director {
     std::atomic<bool> fin_{false};
 };
 
+/// Cuántas PeerConnectionFactory para `participantes` (lo define Carga).
+int fabricasAuto(int participantes);
+
 /// `hinchada trabajar`: se conecta al coordinador y corre lo que le asignan.
 int trabajar(const Opciones& o, Motor& m, const std::atomic<bool>& fin);
 /// `hinchada sonda`: manda la CPU/red/memoria de esta máquina (y de --vigilar).

@@ -23,6 +23,7 @@
 #include "api/data_channel_interface.h"
 
 #include <algorithm>
+#include <atomic>
 #include <set>
 
 namespace hinchada {
@@ -51,6 +52,7 @@ class ParticipanteLiveKit : public Participante {
         esperandoRespuesta_ = negociarDespues_ = false;
         publicado_ = false;
         ultimoPong_ = Participante::Reloj::now();
+        vivo_->store(ultimoPong_.time_since_epoch().count());
         const bool autoSuscribir = g_.suscribir == "todos";
         lk::PedidoUnion u;
         u.autoSuscribir = autoSuscribir;
@@ -75,14 +77,16 @@ class ParticipanteLiveKit : public Participante {
             for (int i = 0; i < 3; ++i) recibirEn(pub_.get(), cricket::MEDIA_TYPE_AUDIO);
             for (int i = 0; i < 3; ++i) recibirEn(pub_.get(), cricket::MEDIA_TYPE_VIDEO);
             std::weak_ptr<Participante> w = debil();
-            ofertar(pub_.get(), [w, u, base, token](std::string sdp, std::string err) mutable {
+            const int gen = generacion_;
+            ofertar(pub_.get(), [w, u, base, token, gen](std::string sdp, std::string err) mutable {
                 auto s = w.lock();
                 if (!s) return;
                 auto* yo = static_cast<ParticipanteLiveKit*>(s.get());
-                yo->fab_.tarea([w, u, base, token, sdp, err]() mutable {
+                yo->fab_.tarea([w, u, base, token, sdp, err, gen]() mutable {
                     auto s2 = w.lock();
                     if (!s2) return;
                     auto* yo2 = static_cast<ParticipanteLiveKit*>(s2.get());
+                    if (yo2->generacion_ != gen || yo2->saliendo_) return;
                     if (!err.empty()) return yo2->fallar(err);
                     u.ofertaPublicador = {"offer", sdp, ++yo2->idOferta_, {}};
                     yo2->esperandoRespuesta_ = true;
@@ -172,7 +176,9 @@ class ParticipanteLiveKit : public Participante {
         Fabrica* fab = &fab_;
         ws_ = c_.red->abrir(
             url, [] {},
-            [w, fab](std::string datos, bool) {
+            [w, fab, vivo = vivo_](std::string datos, bool) {
+                // La señal está viva aunque este hilo esté atrasado: se anota acá, en el de la red.
+                vivo->store(Participante::Reloj::now().time_since_epoch().count());
                 fab->tarea([w, d = std::move(datos)] {
                     if (auto s = w.lock()) static_cast<ParticipanteLiveKit*>(s.get())->manejar(d);
                 });
@@ -304,14 +310,16 @@ class ParticipanteLiveKit : public Participante {
             depurar("respuesta " + std::to_string(d.id) + ":" + m);
         }
         std::weak_ptr<Participante> w = debil();
-        remota(pub_.get(), webrtc::SdpType::kAnswer, d.sdp, [w](std::string err) {
+        const int gen = generacion_;
+        remota(pub_.get(), webrtc::SdpType::kAnswer, d.sdp, [w, gen](std::string err) {
             auto s = w.lock();
             if (!s) return;
             auto* yo = static_cast<ParticipanteLiveKit*>(s.get());
-            yo->fab_.tarea([w, err] {
+            yo->fab_.tarea([w, err, gen] {
                 auto s2 = w.lock();
                 if (!s2) return;
                 auto* y = static_cast<ParticipanteLiveKit*>(s2.get());
+                if (y->generacion_ != gen || !y->pub_) return; // de una conexión anterior
                 if (!err.empty()) return y->fallo(err);
                 y->remotaPub_ = true;
                 for (const auto& c : y->pendientesPub_) y->agregarCandidato(y->pub_.get(), c);
@@ -332,11 +340,13 @@ class ParticipanteLiveKit : public Participante {
         const std::uint32_t id = d.id;
         std::weak_ptr<Participante> w = debil();
         rtc::scoped_refptr<webrtc::PeerConnectionInterface> ref(pc);
-        remota(pc, webrtc::SdpType::kOffer, d.sdp, [w, id, ref](std::string err) {
+        const int gen = generacion_;
+        remota(pc, webrtc::SdpType::kOffer, d.sdp, [w, id, ref, gen](std::string err) {
             auto s = w.lock();
             if (!s) return;
-            s->enHilo([id, ref, err](Participante& p) {
+            s->enHilo([id, ref, err, gen](Participante& p) {
                 auto& yo = static_cast<ParticipanteLiveKit&>(p);
+                if (yo.generacion_ != gen) return; // de una conexión anterior
                 if (!err.empty()) return yo.fallo(err);
                 yo.remotaSub_ = true;
                 for (const auto& c : yo.pendientesSub_) yo.agregarCandidato(ref.get(), c);
@@ -463,11 +473,13 @@ class ParticipanteLiveKit : public Participante {
         negociarDespues_ = false;
         esperandoRespuesta_ = true;
         std::weak_ptr<Participante> w = debil();
-        ofertar(pub_.get(), [w](std::string sdp, std::string err) {
+        const int gen = generacion_;
+        ofertar(pub_.get(), [w, gen](std::string sdp, std::string err) {
             auto s = w.lock();
             if (!s) return;
-            s->enHilo([sdp, err](Participante& p) {
+            s->enHilo([sdp, err, gen](Participante& p) {
                 auto& yo = static_cast<ParticipanteLiveKit&>(p);
+                if (yo.generacion_ != gen) return;
                 if (!err.empty()) {
                     yo.esperandoRespuesta_ = false;
                     return yo.fallo(err);
@@ -515,8 +527,9 @@ class ParticipanteLiveKit : public Participante {
         enHiloEn(pingIntervalo_ * 1000, [gen](Participante& p) {
             auto& yo = static_cast<ParticipanteLiveKit&>(p);
             if (yo.generacion_ != gen || yo.saliendo_ || !yo.ws_) return;
-            const auto sinPong = Participante::Reloj::now() - yo.ultimoPong_;
-            if (sinPong > std::chrono::seconds(yo.pingTimeout_)) return yo.caido("la señalización no contesta (ping)");
+            const auto ultimo = std::max(yo.ultimoPong_, Participante::Reloj::time_point(Participante::Reloj::duration(yo.vivo_->load())));
+            if (Participante::Reloj::now() - ultimo > std::chrono::seconds(yo.pingTimeout_))
+                return yo.caido("la señalización no contesta (ping)");
             const std::int64_t ms = ahoraMsReloj();
             yo.c_.red->enviar(yo.ws_, lk::pedidoPingViejo(ms));
             yo.c_.red->enviar(yo.ws_, lk::pedidoPing(ms, yo.senalRttMs_ > 0 ? static_cast<std::int64_t>(yo.senalRttMs_) : 0));
@@ -582,6 +595,8 @@ class ParticipanteLiveKit : public Participante {
     int pingIntervalo_ = 5, pingTimeout_ = 15;
     int generacion_ = 0;
     Participante::Reloj::time_point ultimoPong_{};
+    /// Cuándo llegó el último mensaje (lo escribe el hilo de la red).
+    std::shared_ptr<std::atomic<Participante::Reloj::rep>> vivo_ = std::make_shared<std::atomic<Participante::Reloj::rep>>(0);
 };
 
 } // namespace

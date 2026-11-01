@@ -17,6 +17,7 @@
 #include "api/set_local_description_observer_interface.h"
 #include "api/set_remote_description_observer_interface.h"
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <map>
@@ -109,6 +110,7 @@ class Participante : public std::enable_shared_from_this<Participante> {
     double senalRttMs_ = -1;
     bool saliendo_ = false;
     std::map<std::string, std::string> publicadorDe_; ///< sid de pista -> identidad
+    std::atomic<bool> midiendo_{false};
 
    private:
     struct Observador;

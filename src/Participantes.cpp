@@ -266,6 +266,7 @@ void Participante::remota(webrtc::PeerConnectionInterface* pc, webrtc::SdpType t
 }
 
 void Participante::agregarCandidato(webrtc::PeerConnectionInterface* pc, const std::string& json) {
+    if (!pc) return;
     std::string cand, mid;
     int idx = 0;
     if (!lk::candidatoDeJson(json, cand, mid, idx) || cand.empty()) return;
@@ -275,6 +276,12 @@ void Participante::agregarCandidato(webrtc::PeerConnectionInterface* pc, const s
 }
 
 void Participante::medir(std::function<void(MuestraParticipante)> listo) {
+    // Una sola medición en vuelo: si el hilo está atrasado no se apilan pedidos.
+    if (midiendo_.exchange(true)) return;
+    listo = [w = weak_from_this(), f = std::move(listo)](MuestraParticipante m) {
+        if (auto s = w.lock()) s->midiendo_ = false;
+        f(std::move(m));
+    };
     enHilo([listo = std::move(listo)](Participante& p) {
         auto m = std::make_shared<MuestraParticipante>();
         m->identidad = p.a_.identidad;

@@ -300,15 +300,18 @@ struct Director::Impl {
     }
 
     void hiloPrometheus() {
-        std::map<std::string, double> previo;
-        Reloj::time_point tPrevio{};
+        // LiveKit actualiza sus contadores de a ráfagas: las tasas, sobre unos 5 s.
+        std::deque<std::pair<Reloj::time_point, std::map<std::string, double>>> historia;
         while (!parar) {
             const auto t0 = Reloj::now();
             std::string cuerpo, err;
             if (httpGet(o.prometheus, o.tls, 2000, cuerpo, err)) {
                 const auto v = leerPrometheus(cuerpo);
                 std::map<std::string, double> tasas;
-                const double dt = std::chrono::duration<double>(t0 - tPrevio).count();
+                while (historia.size() > 1 && t0 - historia[1].first >= std::chrono::seconds(5)) historia.pop_front();
+                static const std::map<std::string, double> vacio;
+                const auto& previo = historia.empty() ? vacio : historia.front().second;
+                const double dt = historia.empty() ? 0 : std::chrono::duration<double>(t0 - historia.front().first).count();
                 const auto tasa = [&](const std::string& k) {
                     const auto a = v.find(k);
                     const auto b = previo.find(k);
@@ -341,8 +344,7 @@ struct Director::Impl {
                     if (const double x = tasa(k); x >= 0) tasas[n] = x;
                 std::lock_guard<std::mutex> g(promMu);
                 promTasas = std::move(tasas);
-                previo = v;
-                tPrevio = t0;
+                historia.emplace_back(t0, v);
             }
             while (!parar && Reloj::now() - t0 < std::chrono::seconds(1))
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -428,8 +430,10 @@ struct Director::Impl {
                 m = t->local->medir();
             } else {
                 std::lock_guard<std::mutex> g(mu);
-                if (!t->vivo || Reloj::now() - t->cuando > std::chrono::seconds(5)) continue;
+                // Un trabajador atrasado (su máquina no da abasto) cuenta con su última muestra.
+                if (!t->vivo || t->cuando == Reloj::time_point{}) continue;
                 m = t->ultima;
+                if (Reloj::now() - t->cuando > std::chrono::seconds(3)) ++s.trabajadoresAtrasados;
             }
             ++s.trabajadores;
             s.totales.sumar(m.totales);
@@ -651,7 +655,8 @@ int Director::correr() {
             // Entrando: termina cuando están todos (o 30 s después de soltar el último).
             if (fase == "entrando" && soltados >= total) {
                 if (finEntrada == Reloj::time_point{}) finEntrada = ahora;
-                if (s.totales.conectando == 0 || ahora - finEntrada > std::chrono::seconds(30)) {
+                const auto resueltos = s.totales.conectados + s.totales.fallidos;
+                if (resueltos >= soltados || ahora - finEntrada > std::chrono::seconds(30)) {
                     fase = "midiendo";
                     s.fase = fase;
                     finMedicion = ahora + std::chrono::milliseconds(static_cast<int>(o.duracionS * 1000));
@@ -709,7 +714,13 @@ int trabajar(const Opciones& o, Motor& m, const std::atomic<bool>& fin) {
         return 2;
     }
     Opciones mias = o;
-    if (!aplicarPerfil(primero["opciones"], mias, err) || !m.preparar(mias, err)) {
+    if (!aplicarPerfil(primero["opciones"], mias, err)) {
+        std::fprintf(stderr, "hinchada: %s\n", err.c_str());
+        return 2;
+    }
+    mias.porProceso = capacidad;
+    if (mias.fabricas <= 0) mias.fabricas = o.fabricas > 0 ? o.fabricas : fabricasAuto(capacidad);
+    if (!m.preparar(mias, err)) {
         std::fprintf(stderr, "hinchada: %s\n", err.c_str());
         return 2;
     }

@@ -97,6 +97,7 @@ struct Totales {
     double senalEntradaKbps = 0, senalSalidaKbps = 0;
     double unionMsSuma = 0;
     std::int64_t unionN = 0;
+    std::int64_t sinRespuesta = 0; ///< participantes que no dieron muestra a tiempo (se usó la anterior)
 
     void sumar(const MuestraParticipante& m);
     void sumar(const Totales& o);

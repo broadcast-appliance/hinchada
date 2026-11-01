@@ -63,7 +63,9 @@ std::string Informe::consola(const Instantanea& s, int mostrar) {
     if (t.caidos > 0) o << " caídos " << t.caidos;
     if (t.fallidos > 0) o << " fallidos " << t.fallidos;
     if (t.reconexiones > 0) o << " reconex " << t.reconexiones;
+    if (t.sinRespuesta > 0) o << " [" << t.sinRespuesta << " sin muestra a tiempo: probador saturado]";
     if (s.trabajadores > 1) o << "  [" << s.trabajadores << " trabajadores]";
+    if (s.trabajadoresAtrasados > 0) o << "  [" << s.trabajadoresAtrasados << " atrasados: su máquina no da abasto]";
     o << "\n";
     std::snprintf(b, sizeof b, "   red WebRTC  ↑ %s Mbps (video %s, audio %s)  ↓ %s Mbps (video %s, audio %s)  señal ↑%.0f ↓%.0f kbps\n",
                   mbps(t.subidaKbps).c_str(), mbps(t.videoSubidaKbps).c_str(), mbps(t.audioSubidaKbps).c_str(),

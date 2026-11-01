@@ -194,6 +194,7 @@ int main(int argc, char** argv) {
         }
     } else if (procesos <= 1) {
         local = std::make_unique<Carga>(false);
+        if (o.fabricas <= 0) o.fabricas = Carga::fabricasPara(total);
         if (!local->preparar(o, err)) {
             std::fprintf(stderr, "hinchada: %s\n", err.c_str());
             return 1;

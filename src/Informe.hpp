@@ -32,6 +32,7 @@ struct Instantanea {
     std::map<std::string, double> servidor;        ///< de Prometheus (ya en tasas)
     double rttP95 = -1;
     int trabajadores = 0;
+    int trabajadoresAtrasados = 0; ///< que no mandaron muestra en 3 s (se usó la última)
 };
 
 class Informe {
