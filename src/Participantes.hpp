@@ -80,6 +80,11 @@ class Participante : public std::enable_shared_from_this<Participante> {
     Pistas crearPistas(webrtc::PeerConnectionInterface* pc,
                        const std::vector<std::vector<webrtc::RtpEncodingParameters>>& videos, bool red,
                        webrtc::RtpTransceiverDirection dir = webrtc::RtpTransceiverDirection::kSendOnly);
+    /// Otro video de la misma cámara con su propia fuente a `fps` (como Chrome, donde cada
+    /// sender recorta los cuadros por su lado: en libwebrtc una pista compartida entrega a
+    /// todos el fps del más lento). Mismo stream; sendonly.
+    rtc::scoped_refptr<webrtc::RtpTransceiverInterface> otroVideo(webrtc::PeerConnectionInterface* pc,
+                                                                  const webrtc::RtpEncodingParameters& e, int fps);
     /// El rid con que se cuenta una salida que no tiene (las capas del gateway van por mid).
     virtual std::string ridDeMid(const std::string&) { return {}; }
     void soltarPistas();
@@ -123,6 +128,7 @@ class Participante : public std::enable_shared_from_this<Participante> {
     std::vector<std::unique_ptr<Observador>> observadores_;
     rtc::scoped_refptr<FuenteVideo> fuenteVideo_;
     rtc::scoped_refptr<FuenteAudio> fuenteAudio_;
+    std::vector<rtc::scoped_refptr<FuenteVideo>> otrasFuentes_;
     struct Sumidero {
         rtc::scoped_refptr<webrtc::VideoTrackInterface> pista;
         std::unique_ptr<SumideroVideo> s;

@@ -194,7 +194,29 @@ Participante::Pistas Participante::crearPistas(webrtc::PeerConnectionInterface* 
     return p;
 }
 
+rtc::scoped_refptr<webrtc::RtpTransceiverInterface> Participante::otroVideo(webrtc::PeerConnectionInterface* pc,
+                                                                           const webrtc::RtpEncodingParameters& e, int fps) {
+    auto fuente = rtc::make_ref_counted<FuenteVideo>();
+    auto pista = fab_.pcf()->CreateVideoTrack(fuente, a_.identidad + "-camara-" + std::to_string(otrasFuentes_.size() + 2));
+    webrtc::RtpTransceiverInit init;
+    init.direction = webrtc::RtpTransceiverDirection::kSendOnly;
+    init.stream_ids = {a_.identidad};
+    init.send_encodings = {e};
+    auto r = pc->AddTransceiver(pista, init);
+    if (!r.ok()) {
+        fallo(std::string("no se pudo agregar el video: ") + r.error().message());
+        return nullptr;
+    }
+    auto t = r.MoveValue();
+    preferirCodec(fab_.pcf(), t.get(), cricket::MEDIA_TYPE_VIDEO, g_.codec);
+    c_.emisora->agregarVideo(g_.ancho, g_.alto, fps, fuente, c_.compartido);
+    otrasFuentes_.push_back(fuente);
+    return t;
+}
+
 void Participante::soltarPistas() {
+    for (auto& f : otrasFuentes_) c_.emisora->quitarVideo(f.get());
+    otrasFuentes_.clear();
     if (fuenteVideo_) c_.emisora->quitarVideo(fuenteVideo_.get());
     if (fuenteAudio_) c_.emisora->quitarAudio(fuenteAudio_.get());
     fuenteVideo_ = nullptr;

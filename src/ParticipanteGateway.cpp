@@ -250,10 +250,12 @@ class ParticipanteGateway : public Participante {
         // La cámara en dos capas (canal web §7, comun/capas.js): la MISMA pista en dos
         // transceptores, una encoding cada uno. Alta hasta 720p a 1,5 Mbps (sendrecv: por
         // ahí baja el retorno) y baja a 180p, 15 cps, 150 kbps. Las dos prendidas al empezar.
-        const Pistas p = crearPistas(pc_.get(), {{encoding(nivelAlta(), capas_.alta)}, {encoding(kBaja, capas_.baja)}},
-                                     false, webrtc::RtpTransceiverDirection::kSendRecv);
-        alta_ = p.videos.size() > 0 ? p.videos[0] : nullptr;
-        baja_ = p.videos.size() > 1 ? p.videos[1] : nullptr;
+        const Pistas p = crearPistas(pc_.get(), {{encoding(nivelAlta(), capas_.alta)}}, false,
+                                     webrtc::RtpTransceiverDirection::kSendRecv);
+        alta_ = p.video;
+        // La baja a 15 cps con su propia fuente (ver otroVideo): con la misma pista,
+        // libwebrtc le bajaría también la alta a 15.
+        baja_ = alta_ ? otroVideo(pc_.get(), encoding(kBaja, capas_.baja), kBaja.fps) : nullptr;
         if (!p.audio) pc_->AddTransceiver(cricket::MEDIA_TYPE_AUDIO, recvonly());
         if (!alta_) pc_->AddTransceiver(cricket::MEDIA_TYPE_VIDEO, recvonly());
         std::weak_ptr<Participante> w = debil();

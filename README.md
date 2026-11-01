@@ -87,12 +87,16 @@ y así no hace falta vendorear protobuf ni protoc.
 
 ## Probar contra el gateway de BroadcastAppliance
 
-Cada participante entra como un invitado de la página `/guest/` (canal `/ws` v1):
-`POST /api/join` con el PIN de la sala, `auth` con el token de un solo uso, `hello`,
-`publish`, oferta/respuesta/ICE por el canal, ping cada 15 s y vuelta con `resume`/`key` si
-se corta. Publica una sola codificación hasta 720p30 a 1,5 Mbps con Opus y recibe el retorno;
-obedece los pedidos de calidad del operador (`calidad-360p`/`720p`) y de la grilla
-(`calidad-grilla-*`) con la misma regla que la página (vale la menor).
+Cada participante entra como un invitado de la página `/guest/` (canal `/ws` v1,
+docs/arquitectura/06-canal-web.md de broadcast-appliance): `POST /api/join` con el PIN de
+la sala, `auth` con el token de un solo uso, `hello`, `publish`/`admitted`, oferta/respuesta/ICE
+por el canal, ping cada 15 s y vuelta con `resume`/`key` si se corta. Publica Opus y la
+**cámara en dos capas** (§7): alta hasta 720p a 1,5 Mbps (por ese transceptor recibe el
+retorno) y baja 180p a 15 cps y 150 kbps, con `capas: {alta, baja}` en la oferta; obedece
+cada `{type:"capas"}` (prende y pausa) y los topes del operador (`calidad-360p/720p/max`) y
+de la grilla (`calidad-grilla-*`) sobre la alta. Diferencia con la página: la baja sale de
+su propia fuente a 15 cps (en libwebrtc una pista compartida por dos transceptores entrega a
+los dos el fps del más lento; en Chrome cada sender recorta por su lado).
 
 ```sh
 export HINCHADA_PIN=…        # el PIN de la sala (o --credencial NOMBRE / --secreto-env VAR)
@@ -143,6 +147,28 @@ ruido o de un `.wav`. Nada suena por los parlantes: el audio recibido se decodif
   `--prometheus http://servidor:6789/metrics`. Si no, en el servidor:
   `HINCHADA_CLAVE=… hinchada sonda --coordinador IP_DEL_PROBADOR:7890 --vigilar livekit-server`
   (con `--abierto` en el `correr` del probador, o con `coordinar`).
+
+## Lo que se midió (una MacBook Pro M1 Pro, 8 núcleos, 32 GB)
+
+Con livekit-server 1.13.11 `--dev` en la MISMA máquina (servidor y probador compiten) y otros
+procesos pesados andando (carga de la máquina 4–10 antes de cada corrida); 720p con simulcast,
+todos ven a todos:
+
+| Corrida | Conectados | Subida / bajada | CPU libre | hinchada | livekit |
+|---|---|---|---|---|---|
+| 2, vista 720p, 2 min | 2/2 | 4,6 / 3,4 Mbps | 61 % | 0,9 núcleos | 0,06 |
+| 10, vista 640×360, 2 min (dynacast apaga f) | 10/10 | 7,2 / 48,7 Mbps, 1740 fps decodificados | 47 % | 2,2 | 0,23 |
+| 10, vista 720p (cada uno decodifica 9×720p30) | 10/10 | 22 / 34 Mbps | 5 % | 5,1 | 0,24 |
+| rampa real, mosaico 320×180, de a 5 cada 20 s | límite a los 20 (CPU libre < 10 %) | 6 / 104 Mbps, 7600 fps decodificados | 8 % | 4,0 | 0,7 |
+| 50 compartido, decodificar 10 %, mosaico | 34/50 (la máquina no da: probador saturado) | 33 / 165 Mbps | 0 % | 3,3 | 3,3 |
+| 300 compartido en 2 procesos (10 oradores, 290 miran) | 300 adentro a los 20 s; después 43 % de pérdida | 8 / 140 Mbps | 0 % | 1,7 | 2,1 |
+
+En limpio: en esta Mac, con el servidor al lado, **unos 20 participantes reales** «todos ven a
+todos» (lo que cuesta es decodificar lo recibido: 20×19 videos) y **unos 30–40 en modo
+compartido**; con muchos que solo miran, varios cientos entran pero el servidor local se ahoga.
+Para medir de verdad un servidor hay que poner el probador en otras máquinas (`coordinar`/`trabajar`).
+Cuando el probador no da abasto lo dice («sin muestra a tiempo», «trabajadores atrasados»):
+esos números son del probador, no del servidor.
 
 ## Lo que queda
 
