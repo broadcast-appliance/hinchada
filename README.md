@@ -148,7 +148,7 @@ ruido o de un `.wav`. Nada suena por los parlantes: el audio recibido se decodif
   `HINCHADA_CLAVE=… hinchada sonda --coordinador IP_DEL_PROBADOR:7890 --vigilar livekit-server`
   (con `--abierto` en el `correr` del probador, o con `coordinar`).
 
-## Lo que se midió (una MacBook Pro M1 Pro, 8 núcleos, 32 GB)
+## Lo que se midió (una MacBook Pro con Apple Silicon, 8 núcleos, 32 GB)
 
 Con livekit-server 1.13.11 `--dev` en la MISMA máquina (servidor y probador compiten) y otros
 procesos pesados andando (carga de la máquina 4–10 antes de cada corrida); 720p con simulcast,
