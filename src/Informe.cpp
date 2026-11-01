@@ -327,9 +327,9 @@ std::string grafico(const std::string& titulo, const std::string& unidad, const 
     // Escala «linda»: 1, 2 o 5 por potencia de diez.
     const double paso = std::pow(10.0, std::floor(std::log10(ymax / 4)));
     double tope = ymax;
-    for (const double m : {1.0, 2.0, 2.5, 5.0, 10.0})
-        if (std::ceil(ymax / (paso * m)) <= 5) {
-            tope = std::ceil(ymax / (paso * m)) * paso * m;
+    for (const double m : {1.0, 2.0, 5.0, 10.0})
+        if (std::ceil(ymax / (paso * m)) <= 4) {
+            tope = 4 * paso * m; // cuatro divisiones redondas
             break;
         }
     const double W = 720, H = 220, L = 52, R = 12, T = 12, B = 26;
@@ -340,10 +340,10 @@ std::string grafico(const std::string& titulo, const std::string& unidad, const 
     o << "<svg viewBox='0 0 " << W << " " << H << "' role=img aria-label='" << escapar(titulo) << "'>";
     if (hasta > desde)
         o << "<rect class=fase x=" << fmt("%.1f", X(desde)) << " y=" << T << " width=" << fmt("%.1f", X(hasta) - X(desde))
-          << " height=" << (H - T - B) << "/>";
+          << " height=" << (H - T - B) << " />";
     for (int i = 0; i <= 4; ++i) {
         const double y = tope * i / 4;
-        o << "<line class=g x1=" << L << " x2=" << (W - R) << " y1=" << fmt("%.1f", Y(y)) << " y2=" << fmt("%.1f", Y(y)) << "/>";
+        o << "<line class=g x1=" << L << " x2=" << (W - R) << " y1=" << fmt("%.1f", Y(y)) << " y2=" << fmt("%.1f", Y(y)) << " />";
         o << "<text class=e x=" << (L - 6) << " y=" << fmt("%.1f", Y(y) + 4) << " text-anchor=end>"
           << fmt(tope >= 10 ? "%.0f" : "%.2g", y) << "</text>";
     }
@@ -408,7 +408,10 @@ pre{white-space:pre-wrap;font-size:12px;color:var(--suave)}
       << fmt("%.0f", o_.decodificar) << "%. La parte sombreada es la medida (todos adentro).</small></p>";
     const auto dato = [&](const char* titulo, const json& v, const char* u) {
         o << "<div class=dato><small>" << titulo << "</small><b>";
-        if (v.is_number() && v.get<double>() >= 0) o << fmt(std::fabs(v.get<double>()) >= 100 ? "%.0f" : "%.1f", v.get<double>()) << " " << u;
+        if (v.is_number() && v.get<double>() >= 0) {
+            const double x = v.get<double>();
+            o << fmt(std::fabs(x) >= 100 || x == std::floor(x) ? "%.0f" : "%.1f", x) << " " << u;
+        }
         else o << "-";
         o << "</b></div>";
     };
