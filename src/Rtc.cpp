@@ -30,6 +30,7 @@
 #include "rtc_base/logging.h"
 #include "rtc_base/ssl_adapter.h"
 #include "rtc_base/time_utils.h"
+#include "system_wrappers/include/clock.h"
 
 #if defined(__APPLE__)
 #include "CodecsMac.hpp"
@@ -1067,7 +1068,8 @@ std::uint64_t Fabrica::descartados() { return g_descartados.load(); }
 // ============================================================================
 
 void SumideroVideo::OnFrame(const webrtc::VideoFrame& f) {
-    cuadros_.fetch_add(1, std::memory_order_relaxed);
+    if (cuadros_.fetch_add(1, std::memory_order_relaxed) == 0)
+        primero_.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
     ancho_.store(f.width(), std::memory_order_relaxed);
     alto_.store(f.height(), std::memory_order_relaxed);
 }
@@ -1123,6 +1125,13 @@ void EstadoStats::leer(const webrtc::RTCStatsReport& r, MuestraParticipante& m,
                 if (par->current_round_trip_time) m.rttMs = std::max(m.rttMs, *par->current_round_trip_time * 1000);
                 if (par->available_outgoing_bitrate)
                     m.bweSalidaKbps = std::max(m.bweSalidaKbps, 0.0) + *par->available_outgoing_bitrate / 1000;
+                // Por dónde va: el candidato local elegido (relay/udp, relay/tcp, host…).
+                if (par->local_candidate_id)
+                    if (const auto* lc = r.GetAs<webrtc::RTCLocalIceCandidateStats>(*par->local_candidate_id)) {
+                        std::string cam = lc->candidate_type.value_or("");
+                        if (cam == "relay" && lc->relay_protocol) cam += "/" + *lc->relay_protocol;
+                        if (!cam.empty()) m.camino = cam;
+                    }
             }
         }
     }
@@ -1189,6 +1198,14 @@ void EstadoStats::leer(const webrtc::RTCStatsReport& r, MuestraParticipante& m,
         e.paquetes = static_cast<std::int64_t>(pq);
         e.perdidos = static_cast<std::int64_t>(pe);
         if (in->jitter) e.jitterMs = *in->jitter * 1000;
+        // La edad de lo que suena (o se ve) ahora: el reloj NTP del que manda (por sus RTCP SR)
+        // del cuadro que se reproduce, contra el de esta máquina. Vale con el servidor en la
+        // misma máquina (o con los relojes sincronizados): de la captura en el servidor a acá.
+        if (in->estimated_playout_timestamp && *in->estimated_playout_timestamp > 0) {
+            const double edad = static_cast<double>(webrtc::Clock::GetRealTimeClock()->CurrentNtpInMilliseconds()) -
+                                *in->estimated_playout_timestamp;
+            if (edad > -1000 && edad < 60000) e.edadMs = edad;
+        }
         if (e.tipo == "video") {
             e.fps = tasa(fr);
             e.fpsDecodificados = dec >= 0 ? tasa(std::max(0.0, dd)) : tasa(delta(in->id() + "/d", &Previo::cuadros,
@@ -1197,6 +1214,14 @@ void EstadoStats::leer(const webrtc::RTCStatsReport& r, MuestraParticipante& m,
             e.ancho = static_cast<int>(in->frame_width.value_or(0));
             e.alto = static_cast<int>(in->frame_height.value_or(0));
             e.congelamientos = static_cast<std::uint32_t>(fz);
+            // Lo que este receptor pidió (retransmisiones, cuadros clave) y cuánto retiene el
+            // jitter buffer por cuadro, en el intervalo.
+            e.nackEnviados = static_cast<std::uint32_t>(delta(in->id(), &Previo::nack, static_cast<double>(in->nack_count.value_or(0))));
+            e.pliEnviados = static_cast<std::uint32_t>(delta(in->id(), &Previo::pli, static_cast<double>(in->pli_count.value_or(0))));
+            const double jbd = delta(in->id() + "/jb", &Previo::bytes, in->jitter_buffer_delay.value_or(0));
+            const double jbe = delta(in->id() + "/jb", &Previo::paquetes,
+                                     static_cast<double>(in->jitter_buffer_emitted_count.value_or(0)));
+            if (jbe > 0) e.bufferMs = 1000.0 * jbd / jbe;
             e.cortado = fz > 0 || (e.fps > 1 && e.decodifica && e.fpsDecodificados < 0.5);
         } else {
             if (in->audio_level && *in->audio_level > 0) e.nivelDb = 20 * std::log10(*in->audio_level);

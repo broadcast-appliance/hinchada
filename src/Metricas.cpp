@@ -15,10 +15,13 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(StreamSalida, pista, tipo, rid, 
                                                 alto, rttMs, perdidaPct, limitacion, pli, nack, codec)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(StreamEntrada, pista, de, tipo, kbps, fps, fpsDecodificados, ancho, alto,
                                                 paquetes, perdidos, jitterMs, congelamientos, nivelDb, ocultamientoPct,
-                                                cortado, decodifica, codec)
+                                                cortado, decodifica, codec, nackEnviados, pliEnviados, bufferMs, edadMs)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(MuestraParticipante, identidad, grupo, estado, subidaKbps, bajadaKbps,
                                                 rttMs, bweSalidaKbps, senalRttMs, dynacast, reconexiones, unionMs, error,
-                                                codecSubida, codecBajada, salidas, entradas)
+                                                codecSubida, codecBajada, camino, primerCuadroMs, salidas, entradas)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(RetornoRecibido, nack, pli, bufferMsSuma, bufferN, resoluciones, fpsMin,
+                                                primerCuadroMsSuma, primerCuadroN, primerCuadroMsMax, edadAudioMsSuma, edadVideoMsSuma,
+                                                edadAudioN, edadVideoN, edadAudioMsMax, edadVideoMsMax)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Totales, objetivo, conectados, conectando, caidos, fallidos, reconexiones,
                                                 subidaKbps, bajadaKbps, videoSubidaKbps, audioSubidaKbps,
                                                 videoBajadaKbps, audioBajadaKbps, videoSalidas, videoSalidasActivas,
@@ -29,7 +32,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Totales, objetivo, conectados, c
                                                 ocultamientoSuma, dynacast, limitadosCpu, limitadosRed,
                                                 senalEntradaKbps, senalSalidaKbps, unionMsSuma, unionN, saltosClave, cambiosTasa,
                                                 ritmoP50Ms, ritmoP95Ms, ritmoMaxMs,
-                                                sinRespuesta, codecsSubida, codecsBajada)
+                                                sinRespuesta, codecsSubida, codecsBajada, caminos, retorno)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(ProcesoVigilado, nombre, pid, cpuPct, nucleos, rssMb)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Interfaz, nombre, entradaMbps, salidaMbps)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(MuestraSistema, maquina, rol, nucleos, cpuPct, ramUsadaMb, ramTotalMb,
@@ -58,6 +61,12 @@ void Totales::sumar(const MuestraParticipante& m) {
     }
     if (!m.codecSubida.empty()) ++codecsSubida[m.codecSubida];
     if (!m.codecBajada.empty()) ++codecsBajada[m.codecBajada];
+    if (!m.camino.empty()) ++caminos[m.camino];
+    if (m.primerCuadroMs >= 0) {
+        retorno.primerCuadroMsSuma += m.primerCuadroMs;
+        ++retorno.primerCuadroN;
+        retorno.primerCuadroMsMax = std::max(retorno.primerCuadroMsMax, m.primerCuadroMs);
+    }
     for (const StreamSalida& s : m.salidas) {
         if (s.tipo == "audio") {
             ++audioSalidas;
@@ -85,6 +94,13 @@ void Totales::sumar(const MuestraParticipante& m) {
             ++jitterN;
         }
         if (e.cortado) ++entradasCortadas;
+        if (e.edadMs >= 0) {
+            const bool audio = e.tipo == "audio";
+            (audio ? retorno.edadAudioMsSuma : retorno.edadVideoMsSuma) += e.edadMs;
+            ++(audio ? retorno.edadAudioN : retorno.edadVideoN);
+            double& mx = audio ? retorno.edadAudioMsMax : retorno.edadVideoMsMax;
+            mx = std::max(mx, e.edadMs);
+        }
         if (e.tipo == "audio") {
             ++audioEntradas;
             audioBajadaKbps += e.kbps;
@@ -98,6 +114,14 @@ void Totales::sumar(const MuestraParticipante& m) {
         ++videoEntradas;
         videoBajadaKbps += e.kbps;
         fpsRecibidos += e.fps;
+        retorno.nack += e.nackEnviados;
+        retorno.pli += e.pliEnviados;
+        if (e.bufferMs >= 0) {
+            retorno.bufferMsSuma += e.bufferMs;
+            ++retorno.bufferN;
+        }
+        if (e.ancho > 0 && e.alto > 0) ++retorno.resoluciones[std::to_string(e.ancho) + "x" + std::to_string(e.alto)];
+        retorno.fpsMin = retorno.fpsMin < 0 ? e.fps : std::min(retorno.fpsMin, e.fps);
         fpsDecodificados += e.fpsDecodificados;
         congelamientos += e.congelamientos;
     }
@@ -156,6 +180,22 @@ void Totales::sumar(const Totales& o) {
     sinRespuesta += o.sinRespuesta;
     for (const auto& [k, v] : o.codecsSubida) codecsSubida[k] += v;
     for (const auto& [k, v] : o.codecsBajada) codecsBajada[k] += v;
+    for (const auto& [k, v] : o.caminos) caminos[k] += v;
+    retorno.nack += o.retorno.nack;
+    retorno.pli += o.retorno.pli;
+    retorno.bufferMsSuma += o.retorno.bufferMsSuma;
+    retorno.bufferN += o.retorno.bufferN;
+    for (const auto& [k, v] : o.retorno.resoluciones) retorno.resoluciones[k] += v;
+    if (o.retorno.fpsMin >= 0) retorno.fpsMin = retorno.fpsMin < 0 ? o.retorno.fpsMin : std::min(retorno.fpsMin, o.retorno.fpsMin);
+    retorno.primerCuadroMsSuma += o.retorno.primerCuadroMsSuma;
+    retorno.primerCuadroN += o.retorno.primerCuadroN;
+    retorno.primerCuadroMsMax = std::max(retorno.primerCuadroMsMax, o.retorno.primerCuadroMsMax);
+    retorno.edadAudioMsSuma += o.retorno.edadAudioMsSuma;
+    retorno.edadVideoMsSuma += o.retorno.edadVideoMsSuma;
+    retorno.edadAudioN += o.retorno.edadAudioN;
+    retorno.edadVideoN += o.retorno.edadVideoN;
+    retorno.edadAudioMsMax = std::max(retorno.edadAudioMsMax, o.retorno.edadAudioMsMax);
+    retorno.edadVideoMsMax = std::max(retorno.edadVideoMsMax, o.retorno.edadVideoMsMax);
 }
 
 std::string etiquetaCodec(const std::string& mimeType, const std::string& fmtp) {

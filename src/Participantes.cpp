@@ -314,6 +314,13 @@ void Participante::medir(std::function<void(MuestraParticipante)> listo) {
         m->error = p.error_;
         m->reconexiones = p.reconexiones_;
         m->unionMs = p.unionMs_;
+        // El primer cuadro recibido (el retorno) que salió del decodificador, desde que empezó a entrar.
+        for (const auto& [id, su] : p.sumideros_) {
+            const std::int64_t t = su.s->primero();
+            if (t == 0) continue;
+            const double ms = std::chrono::duration<double, std::milli>(Reloj::duration(t) - p.inicio_.time_since_epoch()).count();
+            if (ms >= 0 && (m->primerCuadroMs < 0 || ms < m->primerCuadroMs)) m->primerCuadroMs = ms;
+        }
         m->dynacast = p.dynacast_;
         m->senalRttMs = p.senalRttMs_;
         p.dynacast_ = 0;

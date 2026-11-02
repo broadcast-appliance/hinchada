@@ -57,6 +57,9 @@ struct StreamEntrada {
     bool cortado = false;             ///< audio: 200 ms o más sin nada, o video congelado
     bool decodifica = true;           ///< si no, se recibe y se descarta (--decodificar)
     std::string codec;                ///< el negociado (etiquetaCodec)
+    std::uint32_t nackEnviados = 0, pliEnviados = 0; ///< los que pidió este receptor (en el intervalo)
+    double bufferMs = -1;             ///< jitter buffer: jitterBufferDelay / emitidos (en el intervalo)
+    double edadMs = -1;               ///< de la captura en el servidor a la reproducción acá (estimatedPlayoutTimestamp; mismo reloj)
 };
 
 struct MuestraParticipante {
@@ -74,8 +77,29 @@ struct MuestraParticipante {
     /// e inbound-rtp): lo que sube y lo que recibe del servidor (el retorno). Si hay más
     /// de uno, separados por « + »; vacío si todavía no hay (o no hay video).
     std::string codecSubida, codecBajada;
+    /// Por dónde va el medio (el par de candidatos elegido): «relay/udp», «relay/tcp»,
+    /// «host», «srflx»… (el tipo del candidato local y, si es relay, cómo llega al TURN).
+    std::string camino;
+    /// Cuándo salió del decodificador el primer cuadro recibido (el retorno), en ms desde que
+    /// empezó a entrar (−1: todavía no).
+    double primerCuadroMs = -1;
     std::vector<StreamSalida> salidas;
     std::vector<StreamEntrada> entradas;
+};
+
+/// Lo que recibe cada invitado de vuelta (el retorno del gateway): sumable.
+struct RetornoRecibido {
+    std::int64_t nack = 0, pli = 0;          ///< pedidos de retransmisión y de cuadro clave que mandó
+    double bufferMsSuma = 0;                 ///< jitter buffer del video (ms) por stream
+    std::int64_t bufferN = 0;
+    std::map<std::string, std::int64_t> resoluciones; ///< «1280x720» → streams de video recibidos
+    double fpsMin = -1;                      ///< el stream de video que menos cuadros recibe
+    double primerCuadroMsSuma = 0;           ///< primer cuadro del retorno (de los que ya lo tienen)
+    std::int64_t primerCuadroN = 0;
+    double primerCuadroMsMax = -1;
+    double edadAudioMsSuma = 0, edadVideoMsSuma = 0; ///< StreamEntrada::edadMs del retorno
+    std::int64_t edadAudioN = 0, edadVideoN = 0;
+    double edadAudioMsMax = -1, edadVideoMsMax = -1;
 };
 
 /// Sumable. Ver el comentario de arriba.
@@ -113,6 +137,9 @@ struct Totales {
     /// Cuántos participantes suben / reciben video en cada códec (codecSubida/codecBajada
     /// de cada uno; los que todavía no tienen no cuentan).
     std::map<std::string, std::int64_t> codecsSubida, codecsBajada;
+    /// Cuántos van por cada camino (MuestraParticipante::camino).
+    std::map<std::string, std::int64_t> caminos;
+    RetornoRecibido retorno;
 
     void sumar(const MuestraParticipante& m);
     void sumar(const Totales& o);

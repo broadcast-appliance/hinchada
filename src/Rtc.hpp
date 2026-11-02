@@ -208,9 +208,12 @@ class SumideroVideo : public rtc::VideoSinkInterface<webrtc::VideoFrame> {
     std::uint64_t cuadros() const { return cuadros_.load(); }
     int ancho() const { return ancho_.load(); }
     int alto() const { return alto_.load(); }
+    /// Cuándo salió el primero (steady_clock, en sus unidades; 0: ninguno todavía).
+    std::int64_t primero() const { return primero_.load(); }
 
    private:
     std::atomic<std::uint64_t> cuadros_{0};
+    std::atomic<std::int64_t> primero_{0};
     std::atomic<int> ancho_{0}, alto_{0};
 };
 
