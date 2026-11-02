@@ -17,6 +17,10 @@
 //      sobre la alta: vale el menor de los dos.
 //   5. {"type":"ping"} cada 15 s; «media» con el estado de cámara y micrófono;
 //      «bye» al salir. Si se corta, vuelve con resume/key.
+//   6. Con --turn (udp|tcp|mezcla:PCT): como un invitado que viene por pinggy
+//      (assets/web/comun/ice.js), pide GET /api/ice y entra SOLO por relay en el
+//      TURN de la caja, por UDP o por TCP (en la mezcla, PCT % por TCP, repartidos
+//      parejo por número de invitado). --turn-host cambia el host de esas URL.
 // El PIN es el secreto: variable de entorno (HINCHADA_PIN o --secreto-env) o el
 // almacén cifrado; nunca en la línea de comandos.
 // ============================================================================
@@ -58,11 +62,15 @@ class ParticipanteGateway : public Participante {
         std::weak_ptr<Participante> w = debil();
         Fabrica* fab = &fab_;
         const int gen = generacion_;
+        const bool conTurn = !c_.o.turn.empty();
         // El POST es bloqueante: en su propio hilo, no en el de señalización.
-        std::thread([w, fab, base, pedido, tls, gen] {
+        std::thread([w, fab, base, pedido, tls, gen, conTurn] {
             std::string cuerpo, err;
             const bool ok = httpPedir("POST", base + "/api/join", pedido.dump(), tls, 10000, cuerpo, err);
-            fab->tarea([w, ok, cuerpo, err, gen] {
+            // Como ice.js: los servidores ICE se piden antes de armar la conexión.
+            std::string ice, errIce;
+            const bool okIce = !conTurn || httpPedir("GET", base + "/api/ice", "", tls, 10000, ice, errIce);
+            fab->tarea([w, ok, cuerpo, err, gen, conTurn, okIce, ice, errIce] {
                 auto s = w.lock();
                 if (!s) return;
                 auto& yo = static_cast<ParticipanteGateway&>(*s);
@@ -74,6 +82,11 @@ class ParticipanteGateway : public Participante {
                 }
                 yo.token_ = r.value("token", "");
                 yo.sala_ = r.value("room", "");
+                if (conTurn) {
+                    if (!okIce) return yo.caido("no pudo pedir /api/ice: " + errIce, false);
+                    std::string e2;
+                    if (!yo.leerIce(ice, e2)) return yo.caido(e2, true);
+                }
                 yo.abrirCanal();
             });
         }).detach();
@@ -113,6 +126,53 @@ class ParticipanteGateway : public Participante {
     }
 
    private:
+    /// --turn: de la respuesta de /api/ice, las URL del transporte de este invitado (con
+    /// --turn-host, otro host) y política relay. false con `error` si no hay ninguna.
+    bool leerIce(const std::string& cuerpo, std::string& error) {
+        ice_.clear();
+        const json r = json::parse(cuerpo, nullptr, false);
+        const std::string& modo = c_.o.turn;
+        bool tcp = modo == "tcp";
+        if (modo.rfind("mezcla:", 0) == 0) {
+            // PCT % por TCP, repartidos parejo: el i-ésimo va por TCP si al sumarlo el
+            // redondeo hacia abajo de i·PCT/100 cambia.
+            const long pct = std::atol(modo.c_str() + 7);
+            const long i = a_.indice;
+            tcp = ((i + 1) * pct) / 100 > (i * pct) / 100;
+        }
+        transporte_ = tcp ? "tcp" : "udp";
+        if (!r.is_object() || !r.contains("iceServers") || !r["iceServers"].is_array())
+            return (error = "/api/ice no contestó un JSON con iceServers"), false;
+        for (const json& s : r["iceServers"]) {
+            webrtc::PeerConnectionInterface::IceServer is;
+            is.username = s.value("username", "");
+            is.password = s.value("credential", "");
+            std::vector<std::string> urls;
+            if (s.contains("urls") && s["urls"].is_array())
+                for (const json& u : s["urls"]) urls.push_back(u.get<std::string>());
+            else if (s.contains("urls") && s["urls"].is_string()) urls.push_back(s["urls"].get<std::string>());
+            for (std::string u : urls) {
+                const bool esTcp = u.find("transport=tcp") != std::string::npos || u.rfind("turns:", 0) == 0;
+                if (esTcp != tcp || u.rfind("turn", 0) != 0) continue;
+                if (!c_.o.turnHost.empty()) {
+                    // turn[s]:HOST:PUERTO?…: se cambia HOST.
+                    const std::size_t dos = u.find(':');
+                    const std::size_t fin = u.find(':', dos + 1);
+                    if (dos != std::string::npos && fin != std::string::npos)
+                        u = u.substr(0, dos + 1) + c_.o.turnHost + u.substr(fin);
+                }
+                is.urls.push_back(u);
+            }
+            if (!is.urls.empty()) ice_.push_back(is);
+        }
+        if (ice_.empty())
+            return (error = "/api/ice no da un TURN por " + transporte_ +
+                            " (¿pinggy y «TURN por el túnel» prendidos? ¿«turnUdp» para UDP?): " + cuerpo.substr(0, 300)),
+                   false;
+        depurar("TURN por " + transporte_ + ": " + ice_.front().urls.front());
+        return true;
+    }
+
     void mandar(const json& j) {
         if (ws_) c_.red->enviar(ws_, j.dump(), false); // el canal v1 es todo texto
     }
@@ -245,7 +305,7 @@ class ParticipanteGateway : public Participante {
         remota_ = false;
         pendientes_.clear();
         std::string err;
-        pc_ = crearPc(0, configuracionPc({}, false), err);
+        pc_ = crearPc(0, configuracionPc(ice_, !ice_.empty()), err);
         if (!pc_) return fallo(err);
         // La cámara en dos capas (canal web §7, comun/capas.js): la MISMA pista en dos
         // transceptores, una encoding cada uno. Alta hasta 720p a 1,5 Mbps (sendrecv: por
@@ -379,6 +439,8 @@ class ParticipanteGateway : public Participante {
     }
 
     std::uint64_t ws_ = 0;
+    std::vector<webrtc::PeerConnectionInterface::IceServer> ice_; ///< --turn: el TURN de /api/ice
+    std::string transporte_;                                       ///< --turn: «udp» o «tcp»
     rtc::scoped_refptr<webrtc::PeerConnectionInterface> pc_;
     rtc::scoped_refptr<webrtc::RtpTransceiverInterface> alta_, baja_;
     Capas capas_;

@@ -108,6 +108,19 @@ export HINCHADA_PIN=…        # el PIN de la sala (o --credencial NOMBRE / --se
 intentos de entrada por IP (`/api/join`), así que para muchos invitados conviene repartir
 entre varias máquinas.
 
+**Por el TURN de la caja** (como un invitado que viene por pinggy): `--turn udp|tcp|mezcla:PCT`
+pide `GET /api/ice`, se queda con las URL de ese transporte y arma la conexión con política
+`relay` (solo candidatos del TURN). En la mezcla, PCT % van por TCP, repartidos parejo por
+número de invitado. Sirve contra el TURN local (`--url http://127.0.0.1:8787`: /api/ice da el
+de la IP de la LAN), contra el de otra máquina por la LAN y contra los extremos públicos de
+pinggy (`--url` con la dirección pública: /api/ice contesta `turn:x.a.pinggy.link:PUERTO`). El
+TURN tiene que estar prendido en la caja (pinggy + «TURN por el túnel»; para UDP, «turnUdp»).
+`--turn-host HOST` cambia el host de esas URL. Cada muestra dice por dónde va cada invitado
+(`camino`: `relay/udp`, `relay/tcp`, `host`…) y, del retorno, lo que recibe: cuadros, tamaño,
+congelamientos, jitter, pérdida, NACK y PLI que pidió, el jitter buffer, el primer cuadro y la
+edad de lo que se reproduce (estimatedPlayoutTimestamp: vale con la caja en la misma máquina o
+con los relojes sincronizados). `--entrada-cada 0` los hace entrar a todos a la vez.
+
 ## Perfiles
 
 Todo lo de la línea de comandos se puede poner en un JSON (`--perfil archivo.json`), con las

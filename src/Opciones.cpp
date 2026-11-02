@@ -203,6 +203,21 @@ bool aplicarPerfil(const json& j, Opciones& o, std::string& error) {
         else if (k == "video-archivo") o.videoArchivo = s;
         else if (k == "audio-archivo") o.audioArchivo = s;
         else if (k == "prefijo") o.prefijo = s;
+        else if (k == "turn") {
+            const bool mezcla = s.rfind("mezcla:", 0) == 0;
+            if (s != "udp" && s != "tcp" && s != "no" && !s.empty() && !mezcla) {
+                error = "--turn: udp, tcp o mezcla:PCT (no «" + s + "»)";
+                return false;
+            }
+            if (mezcla) {
+                const int pct = std::atoi(s.c_str() + 7);
+                if (pct < 0 || pct > 100) {
+                    error = "--turn mezcla:PCT con PCT entre 0 y 100";
+                    return false;
+                }
+            }
+            o.turn = s == "no" ? std::string() : s;
+        } else if (k == "turn-host") o.turnHost = s;
         else if (k == "durante") o.duracionS = leerDuracion(s);
         else if (k == "entrada-cada") o.entradaCadaMs = leerDuracion(s) * 1000.0;
         else if (k == "rampa") {
@@ -440,6 +455,8 @@ json aJson(const Opciones& o) {
             {"video-archivo", o.videoArchivo},
             {"audio-archivo", o.audioArchivo},
             {"prefijo", o.prefijo},
+            {"turn", o.turn},
+            {"turn-host", o.turnHost},
             {"durante", std::to_string(o.duracionS) + "s"},
             {"entrada-cada", std::to_string(o.entradaCadaMs) + "ms"},
             {"rampa", rampa},
@@ -539,7 +556,10 @@ ESCALA
   --por-proceso N              participantes por proceso (macOS: 150; libwebrtc usa select() allí)
   --procesos N                 procesos locales (auto)
   --fabricas N                 PeerConnectionFactory por proceso (auto)
-  --entrada-cada 100ms         separación entre entradas
+  --turn udp|tcp|mezcla:PCT    gateway: entrar por su TURN (GET /api/ice, política relay) como un invitado
+                               que viene por pinggy; mezcla:10 = 10 % por TCP y el resto por UDP
+  --turn-host HOST             reemplaza el host de las URL del TURN (p. ej. 127.0.0.1)
+  --entrada-cada 100ms         separación entre entradas (0 = todos a la vez, en ráfaga)
   --rampa PASO,CADA            p. ej. 10,30s: agrega de a 10 cada 30 s hasta el total o el límite
   --limite cpu=10,perdida=5,decodificados=80,fallidos=5
 

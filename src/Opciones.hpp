@@ -64,6 +64,12 @@ struct Opciones {
     std::string livekitCamino = "auto"; ///< auto (v1 y si no, v0), v1 (una conexión), v0 (dos)
     std::string tokenEnv;          ///< gateway: variable con el token de invitado (o el PIN)
     OpcionesTls tls;
+    /// Gateway: entrar por el TURN de la caja como un invitado que viene por pinggy
+    /// (assets/web/comun/ice.js): los servidores de GET /api/ice y política «relay».
+    /// «udp», «tcp» o «mezcla:PCT» (PCT % de los invitados por TCP, el resto por UDP); vacío = directo.
+    std::string turn;
+    /// Reemplaza el host de las URL del TURN que da /api/ice (p. ej. 127.0.0.1); vacío = el que viene.
+    std::string turnHost;
 
     // Qué se manda y cómo
     std::string modo = "real";     ///< real (cada uno codifica) | compartido (una codificación por capa) | grabado (bytes ya codificados en loop)
