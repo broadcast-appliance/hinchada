@@ -29,7 +29,7 @@ if [ "$IMAGEN" = hinchada-compilar ] && ! docker image inspect hinchada-compilar
 fi
 git archive --format=tar HEAD > dist/.fuente.tar
 docker run --rm --platform linux/amd64 \
-    -v hinchada-linux:/trabajo -v "$ROOT/dist:/salida" "${CACHE_ARGS[@]}" \
+    -v hinchada-linux:/trabajo -v "$ROOT/dist:/salida" ${CACHE_ARGS[@]+"${CACHE_ARGS[@]}"} \
     -v hinchada-ccache:/ccache -e CCACHE_DIR=/ccache -e CCACHE_MAXSIZE=10G \
     "$IMAGEN" bash -euc "
         if ! command -v clang >/dev/null || ! command -v cmake >/dev/null || ! command -v ninja >/dev/null || ! command -v rsync >/dev/null; then
