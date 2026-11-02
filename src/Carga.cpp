@@ -3,6 +3,8 @@
 // ============================================================================
 #include "Carga.hpp"
 
+#include "Grabado.hpp"
+
 #include <algorithm>
 #include <condition_variable>
 #include <set>
@@ -27,13 +29,19 @@ Carga::~Carga() { terminar(); }
 bool Carga::preparar(const Opciones& o, std::string& error) {
     ctx_.o = o;
     ctx_.compartido = o.modo == "compartido";
+    ctx_.grabado = o.modo == "grabado";
     if (medirSistema_) sistema_ = std::make_unique<Sistema>(std::vector<std::string>{}, "probador");
     red_ = std::make_unique<RedWs>(o.tls);
-    emisora_ = std::make_unique<Emisora>(o.videoArchivo, o.audioArchivo);
+    emisora_ = std::make_unique<Emisora>(o.videoArchivo, o.audioArchivo, ctx_.grabado, o.voz);
     if (!emisora_->ok(error)) return false;
+    if (ctx_.grabado) {
+        reproductor_ = Reproductor::abrir(o, error);
+        if (!reproductor_) return false;
+    }
     if (ctx_.compartido) central_ = std::make_unique<Central>(*emisora_);
     AjustesRtc a;
     a.compartido = ctx_.compartido;
+    a.grabado = reproductor_;
     a.decodificarPct = o.decodificar;
     a.decodificarAudio = o.decodificarAudio;
     const int n = o.fabricas > 0 ? o.fabricas : fabricasPara(10);
@@ -144,6 +152,20 @@ MuestraTrabajador Carga::medir() {
         if (dt > 0.1 && d >= descartados_) mt.totales.fpsRecibidos += static_cast<double>(d - descartados_) / dt;
         descartados_ = d;
     }
+    // Modo grabado: saltos al próximo cuadro clave (pedidos del servidor) y cambios de tasa.
+    {
+        const std::uint64_t sa = Reproductor::saltosClave(), ca = Reproductor::cambiosTasa();
+        mt.totales.saltosClave = static_cast<std::int64_t>(sa - saltos_);
+        mt.totales.cambiosTasa = static_cast<std::int64_t>(ca - cambios_);
+        saltos_ = sa;
+        cambios_ = ca;
+        double p50 = -1, p95 = -1, maximo = -1;
+        if (Reproductor::ritmo(p50, p95, maximo)) {
+            mt.totales.ritmoP50Ms = p50;
+            mt.totales.ritmoP95Ms = p95;
+            mt.totales.ritmoMaxMs = maximo;
+        }
+    }
     if (sistema_) mt.sistema = sistema_->medir();
     return mt;
 }
@@ -168,6 +190,7 @@ void Carga::terminar() {
     if (emisora_) emisora_->parar();
     central_.reset();
     fabricas_.clear();
+    reproductor_.reset();
     red_.reset();
     emisora_.reset();
 }

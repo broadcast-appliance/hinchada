@@ -33,6 +33,7 @@ struct Contexto {
     RedWs* red = nullptr;
     Emisora* emisora = nullptr;
     bool compartido = false;
+    bool grabado = false;
 };
 
 class Participante : public std::enable_shared_from_this<Participante> {

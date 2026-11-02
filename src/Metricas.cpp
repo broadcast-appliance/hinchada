@@ -26,7 +26,9 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Totales, objetivo, conectados, c
                                                 fpsDecodificados, paquetesRecibidos, paquetesPerdidos, rttSuma, rttN,
                                                 rttMax, jitterSuma, jitterN, congelamientos, nivelSuma, nivelN,
                                                 ocultamientoSuma, dynacast, limitadosCpu, limitadosRed,
-                                                senalEntradaKbps, senalSalidaKbps, unionMsSuma, unionN, sinRespuesta)
+                                                senalEntradaKbps, senalSalidaKbps, unionMsSuma, unionN, saltosClave, cambiosTasa,
+                                                ritmoP50Ms, ritmoP95Ms, ritmoMaxMs,
+                                                sinRespuesta)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(ProcesoVigilado, nombre, pid, cpuPct, nucleos, rssMb)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Interfaz, nombre, entradaMbps, salidaMbps)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(MuestraSistema, maquina, rol, nucleos, cpuPct, ramUsadaMb, ramTotalMb,
@@ -143,6 +145,11 @@ void Totales::sumar(const Totales& o) {
     senalSalidaKbps += o.senalSalidaKbps;
     unionMsSuma += o.unionMsSuma;
     unionN += o.unionN;
+    saltosClave += o.saltosClave;
+    cambiosTasa += o.cambiosTasa;
+    ritmoP50Ms = std::max(ritmoP50Ms, o.ritmoP50Ms);
+    ritmoP95Ms = std::max(ritmoP95Ms, o.ritmoP95Ms);
+    ritmoMaxMs = std::max(ritmoMaxMs, o.ritmoMaxMs);
     sinRespuesta += o.sinRespuesta;
 }
 

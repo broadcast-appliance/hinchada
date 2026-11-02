@@ -86,6 +86,13 @@ std::string Informe::consola(const Instantanea& s, int mostrar) {
                   t.fpsRecibidos, t.fpsDecodificados, static_cast<long long>(t.congelamientos),
                   static_cast<long long>(t.dynacast));
     o << b;
+    if (t.saltosClave + t.cambiosTasa > 0 || t.ritmoP50Ms >= 0) {
+        o << "               grabado: saltos a cuadro clave " << t.saltosClave << ", cambios de tasa " << t.cambiosTasa;
+        if (t.ritmoP50Ms >= 0)
+            o << "; ritmo (desvío del período) p50 " << fmt("%.0f", t.ritmoP50Ms) << " p95 " << fmt("%.0f", t.ritmoP95Ms)
+              << " máx " << fmt("%.0f", t.ritmoMaxMs) << " ms";
+        o << "\n";
+    }
     if (t.limitadosCpu + t.limitadosRed > 0)
         o << "               capas limitadas por CPU " << t.limitadosCpu << ", por red " << t.limitadosRed << "\n";
     std::snprintf(b, sizeof b, "   audio       %lld enviados, %lld recibidos  nivel %s dBFS  ocultamiento %.2f%%  cortados %lld\n",
@@ -297,6 +304,26 @@ json Informe::resumen() const {
     r["dynacast"] = [&] {
         std::int64_t c = 0;
         for (const Punto& p : puntos_) c += p.tot.dynacast;
+        return c;
+    }();
+    r["saltosClave"] = [&] {
+        std::int64_t c = 0;
+        for (const Punto& p : puntos_) c += p.tot.saltosClave;
+        return c;
+    }();
+    r["ritmoP95MsMax"] = [&] {
+        double m = -1;
+        for (const Punto& p : puntos_) m = std::max(m, p.tot.ritmoP95Ms);
+        return m;
+    }();
+    r["ritmoMaxMs"] = [&] {
+        double m = -1;
+        for (const Punto& p : puntos_) m = std::max(m, p.tot.ritmoMaxMs);
+        return m;
+    }();
+    r["cambiosTasa"] = [&] {
+        std::int64_t c = 0;
+        for (const Punto& p : puntos_) c += p.tot.cambiosTasa;
         return c;
     }();
     return r;

@@ -5,6 +5,7 @@
 // ============================================================================
 #include "Credenciales.hpp"
 #include "Generadores.hpp"
+#include "Grabacion.hpp"
 #include "Informe.hpp"
 #include "LiveKitProto.hpp"
 #include "Metricas.hpp"
@@ -262,7 +263,7 @@ static void generadores() {
     CuadroI420 d;
     g.cuadro(1, d);
     CHEQUEAR(c.y != d.y); // se mueve
-    GeneradorAudio a;
+    GeneradorAudio a("", false); // el tono continuo
     std::int16_t m[GeneradorAudio::kMuestras10ms];
     a.siguiente(m);
     const double nivel = nivelDbfs(m, GeneradorAudio::kMuestras10ms);
@@ -304,6 +305,102 @@ static void simulcast() {
     CHEQUEAR(c.size() == 3 && c[0].ancho == 240 && c[2].bps == 1300000);
 }
 
+static void locutores() {
+    // De a K: en cada instante hablan exactamente K de los N.
+    for (std::int64_t ms = 0; ms < 60000; ms += 1700) {
+        int n = 0;
+        for (int i = 0; i < 20; ++i) n += hablando(i, 20, 3, ms) ? 1 : 0;
+        CHEQUEAR(n == 3);
+    }
+    // A su ritmo: cada uno habla un rato y calla otro; nunca todos a la vez todo el tiempo.
+    int hablaron = 0, total = 0;
+    for (int i = 0; i < 20; ++i) {
+        int si = 0;
+        for (std::int64_t ms = 0; ms < 200000; ms += 100) si += hablando(i, 20, 0, ms) ? 1 : 0;
+        CHEQUEAR(si > 0 && si < 2000);
+        hablaron += si;
+        total += 2000;
+    }
+    CHEQUEAR(hablaron > total / 8 && hablaron < total / 2);
+    CHEQUEAR(hablando(5, 20, -1, 12345));
+    // La voz tiene pausas (respiros) y suena cuando habla.
+    GeneradorAudio voz;
+    std::int16_t b[GeneradorAudio::kMuestras10ms];
+    int callados = 0, sonando = 0;
+    for (int i = 0; i < 1060; ++i) {
+        voz.siguiente(b);
+        const double db = nivelDbfs(b, GeneradorAudio::kMuestras10ms);
+        if (db < -60) ++callados;
+        if (db > -35) ++sonando;
+    }
+    CHEQUEAR(callados > 50 && sonando > 500);
+    // El número sobreimpreso cambia el cuadro; el patrón periódico vuelve al principio.
+    GeneradorVideo g(320, 180), h(320, 180);
+    g.periodico(60);
+    h.periodico(60);
+    h.numero(7);
+    CuadroI420 a, c, d;
+    g.cuadro(0, a);
+    g.cuadro(60, c);
+    h.cuadro(0, d);
+    CHEQUEAR(a.y == c.y && a.u == c.u);
+    CHEQUEAR(a.y != d.y);
+}
+
+static void grabacion() {
+    Grabacion g;
+    g.claveCadaS = 1;
+    g.largoS = 2;
+    auto pista = [&](const char* codec, int ancho, int alto, int fps, int kbps) {
+        PistaGrabada p;
+        p.codec = codec;
+        p.ancho = ancho;
+        p.alto = alto;
+        p.fps = fps;
+        p.kbps = kbps;
+        for (int i = 0; i < 4; ++i) {
+            CuadroGrabado c;
+            c.desde = static_cast<std::uint32_t>(g.datos.size());
+            c.largo = 3;
+            c.clave = i == 0 || i == 2;
+            g.datos.insert(g.datos.end(), {1, 2, static_cast<std::uint8_t>(i)});
+            p.cuadros.push_back(c);
+        }
+        g.pistas.push_back(p);
+    };
+    pista("VP8", 1280, 720, 30, 1700);
+    pista("VP8", 1280, 720, 30, 800);
+    pista("VP8", 320, 180, 15, 150);
+    pista("H264", 1280, 720, 30, 1500);
+    CuadroGrabado a;
+    a.desde = 0;
+    a.largo = 2;
+    g.audio.push_back(a);
+    const std::string ruta = (std::filesystem::temp_directory_path() / "hinchada-test.hgr").string();
+    std::string err;
+    CHEQUEAR(g.guardar(ruta, err));
+    Grabacion h;
+    CHEQUEAR(h.cargar(ruta, err));
+    std::filesystem::remove(ruta);
+    CHEQUEAR(h.pistas.size() == 4 && h.audio.size() == 1 && h.datos == g.datos);
+    CHEQUEAR(h.pistas[0].cuadros[2].clave && !h.pistas[0].cuadros[1].clave);
+    CHEQUEAR(h.pistas[0].proximaClave(1) == 2 && h.pistas[0].proximaClave(3) == 0);
+    const PistaGrabada* p = h.elegir("vp8", 720, 30, 1700);
+    CHEQUEAR(p && p->kbps == 1700);
+    p = h.elegir("vp8", 720, 30, 1000); // no entra la de 1700: la de 800
+    CHEQUEAR(p && p->kbps == 800);
+    p = h.elegir("vp8", 720, 30, 100); // ninguna entra: la más baja
+    CHEQUEAR(p && p->kbps == 800);
+    p = h.elegir("VP8", 180, 15, 150);
+    CHEQUEAR(p && p->alto == 180);
+    p = h.elegir("h264", 360, 30, 500); // la única de H.264
+    CHEQUEAR(p && p->codec == "H264");
+    CHEQUEAR(h.elegir("vp9", 720, 30, 1000) == nullptr);
+    CHEQUEAR(h.tasas(h.pistas[1]).size() == 2);
+    Grabacion mala;
+    CHEQUEAR(!mala.cargar("/no/existe.hgr", err));
+}
+
 static void sistema() {
     Sistema s({}, "probador");
     s.medir();
@@ -321,6 +418,8 @@ int main() {
     generadores();
     credenciales();
     simulcast();
+    grabacion();
+    locutores();
     sistema();
     if (fallas == 0) std::printf("test_nucleo: todo bien\n");
     return fallas == 0 ? 0 : 1;

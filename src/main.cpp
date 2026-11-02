@@ -6,6 +6,7 @@
 #include "Carga.hpp"
 #include "Coordinacion.hpp"
 #include "Credenciales.hpp"
+#include "Grabado.hpp"
 #include "Informe.hpp"
 #include "Opciones.hpp"
 #include "Plataforma.hpp"
@@ -131,6 +132,13 @@ int main(int argc, char** argv) {
     }
     if (o.comando == "clave") return comandoClave(o);
     if (o.comando == "token") return comandoToken(o);
+    if (o.comando == "grabar") {
+        if (!grabar(o, err)) {
+            std::fprintf(stderr, "hinchada: %s\n", err.c_str());
+            return 1;
+        }
+        return 0;
+    }
     if (o.comando == "sonda") {
         if (o.coordinador.empty()) {
             std::fprintf(stderr, "hinchada: falta --coordinador host:puerto\n");
@@ -163,6 +171,11 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (o.salida.empty()) o.salida = carpetaPorDefecto();
+    // Modo grabado sin el archivo: se graba acá, una vez, antes de repartir en procesos.
+    if (o.modo == "grabado" && !std::filesystem::exists(rutaGrabado(o)) && !grabar(o, err)) {
+        std::fprintf(stderr, "hinchada: %s\n", err.c_str());
+        return 1;
+    }
     const int total = totalParticipantes(o);
     const int porProceso = o.porProceso > 0 ? o.porProceso : porProcesoDefecto();
     int procesos = o.comando == "coordinar" ? 0 : (o.procesos > 0 ? o.procesos : (total + porProceso - 1) / porProceso);

@@ -40,9 +40,16 @@ class GeneradorVideo {
     int alto() const { return alto_; }
     /// El cuadro `n` (n crece de a uno). Sobrescribe `c`.
     void cuadro(std::int64_t n, CuadroI420& c);
+    /// Patrón que se repite cada `cuadros` sin salto (el loop del modo grabado): la
+    /// cámara va y vuelve, la caja rebota y el color da la vuelta justo en ese largo.
+    void periodico(int cuadros) { periodo_ = cuadros; }
+    /// Un número grande arriba a la izquierda (el del invitado); −1: ninguno.
+    void numero(int n) { numero_ = n; }
 
    private:
     void patron(std::int64_t n, CuadroI420& c);
+    void dibujarNumero(CuadroI420& c) const;
+    int periodo_ = 0, numero_ = -1;
     bool leerY4m(CuadroI420& c);
     int ancho_ = 0, alto_ = 0;
     std::vector<std::uint8_t> textura_; ///< ruido, del doble de tamaño
@@ -56,8 +63,9 @@ class GeneradorAudio {
    public:
     static constexpr int kTasa = 48000;
     static constexpr int kMuestras10ms = kTasa / 100;
-    /// `wav` vacío = tono.
-    explicit GeneradorAudio(std::string wav = {});
+    /// `wav` vacío = sintético: `voz` (sílabas de una voz con frases y respiros, como
+    /// alguien hablando) o un tono continuo.
+    explicit GeneradorAudio(std::string wav = {}, bool voz = true);
     bool ok(std::string* error = nullptr) const;
     /// Los siguientes 10 ms (480 muestras mono).
     void siguiente(std::int16_t* out);
@@ -66,9 +74,17 @@ class GeneradorAudio {
     std::vector<std::int16_t> wav_; ///< ya a 48 kHz mono
     std::size_t pos_ = 0;
     double fase1_ = 0, fase2_ = 0;
+    bool voz_ = true;
+    std::int64_t t_ = 0; ///< muestras desde el principio (voz)
     std::uint32_t ruido_ = 12345;
     std::string error_;
 };
+
+/// Si el participante `indice` (de `total`) habla en el instante `ms` (reloj de pared:
+/// todos los procesos y máquinas coinciden). `k` < 0: todos siempre; `k` = 0: cada uno a
+/// su ritmo (habla 3–7 s cada 12–20 s, distinto en cada uno); `k` > 0: de a K por vez,
+/// turnos de 6 s que rotan.
+bool hablando(int indice, int total, int k, std::int64_t ms);
 
 /// Nivel RMS en dBFS de un bloque de muestras (−100 si es silencio puro).
 double nivelDbfs(const std::int16_t* m, std::size_t n, std::size_t canales = 1);

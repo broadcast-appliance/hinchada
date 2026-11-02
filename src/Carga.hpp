@@ -38,10 +38,11 @@ class Carga : public Motor {
     std::unique_ptr<RedWs> red_;
     std::unique_ptr<Emisora> emisora_;
     std::unique_ptr<Central> central_;
+    std::shared_ptr<Reproductor> reproductor_;
     std::vector<std::unique_ptr<Fabrica>> fabricas_;
     std::mutex mu_;
     std::vector<std::shared_ptr<Participante>> participantes_;
-    std::uint64_t senalEntrada_ = 0, senalSalida_ = 0, descartados_ = 0;
+    std::uint64_t senalEntrada_ = 0, senalSalida_ = 0, descartados_ = 0, saltos_ = 0, cambios_ = 0;
     std::chrono::steady_clock::time_point tSenal_{};
     bool terminado_ = false;
     std::map<std::string, MuestraParticipante> ultimas_;

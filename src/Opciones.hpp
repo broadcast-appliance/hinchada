@@ -63,8 +63,16 @@ struct Opciones {
     OpcionesTls tls;
 
     // Qué se manda y cómo
-    std::string modo = "real";     ///< real (cada uno codifica) | compartido (una codificación por capa)
-    double decodificar = 100;      ///< % de los videos recibidos que se decodifican
+    std::string modo = "real";     ///< real (cada uno codifica) | compartido (una codificación por capa) | grabado (bytes ya codificados en loop)
+    double decodificar = -1;       ///< % de los videos recibidos que se decodifican (−1: 100, o 5 en modo grabado)
+    std::string grabadoArchivo;    ///< modo grabado y «grabar»: el archivo (vacío: grabado.hgr al lado del programa)
+    double claveCadaS = 2;         ///< grabar: un cuadro clave cada tanto
+    double largoGrabadoS = 4;      ///< grabar: cuánto dura el loop (el patrón es periódico: no se nota la vuelta)
+    std::vector<std::string> codecsGrabar = {"vp8", "h264"};
+    int numeros = 40;              ///< grabar: invitados con su número sobreimpreso (0: ninguno)
+    std::vector<std::string> codecsNumeros = {"vp8"}; ///< grabar: en qué codecs van las variantes con número
+    int hablan = 0;                ///< audio: −1 todos siempre; 0 cada uno a su ritmo; K de a K por vez
+    bool voz = true;               ///< audio sintético: una voz con frases (si no, un tono continuo)
     bool decodificarAudio = true;
     std::string videoArchivo;      ///< .y4m
     std::string audioArchivo;      ///< .wav

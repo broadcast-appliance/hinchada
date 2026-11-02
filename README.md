@@ -133,9 +133,47 @@ ruido o de un `.wav`. Nada suena por los parlantes: el audio recibido se decodif
 - **Modo compartido** (`--modo compartido`): una codificación por capa (por tamaño, fps y
   bitrate) y la misma salida para todos los que publican. Cada participante sigue teniendo su
   pila entera (paquetes, retransmisiones, control de congestión, dynacast: una capa que el
-  servidor no pide no se entrega). Para cientos o miles.
+  servidor no pide no se entrega; en el gateway, una capa en pausa por `{type:"capas"}` deja de
+  salir). Para cientos o miles.
+- **Modo grabado** (`--modo grabado`): nadie codifica nada. `hinchada grabar` codifica UNA VEZ
+  el patrón de prueba en todas las capas que piden los servidores y lo guarda en
+  `grabado.hgr` (al lado del programa, o `--grabado ARCHIVO`; si no está o es de otra versión,
+  la primera corrida lo graba sola, unos minutos): para LiveKit las tres del simulcast
+  (q 320×180@20, h 640×360@20, f 1280×720@30), para el gateway la alta 720p30 (y sus topes de
+  360p y 180p) y la baja 180p15, cada una en tres a cinco tasas (de 1,7 Mbps a 500 kbps la de
+  720p), en VP8 y H.264 (VideoToolbox, «constrained baseline» 42e01f; en Linux y Windows solo
+  VP8), con un cuadro clave cada 2 s (`--clave-cada`) en un loop de 4 s (`--largo-grabado`)
+  que empieza en uno. El patrón es periódico (la cámara va y vuelve, la caja rebota y el
+  color da la vuelta justo en el largo del loop): la vuelta no se nota. La tasa principal de
+  cada capa se graba además con el **número de cada invitado** sobreimpreso, grande, arriba
+  a la izquierda (`--numeros 40` variantes, en `--codecs-numeros vp8`); el invitado N manda
+  la variante N (si hay más invitados que variantes, se repiten); las tasas bajas, las que
+  se usan cuando la red no da, son comunes, sin número. Audio: Opus a 48 kbps en paquetes
+  de 20 ms, de una voz sintética (sílabas, frases, respiros) y paquetes de silencio.
+
+  Al publicar, el «codificador» de cada participante es de paso: libwebrtc le sigue pasando
+  cuadros a su hora (cuadros vacíos, sin píxeles: nada se genera ni se escala) y por cada
+  capa que tiene prendida entrega el cuadro siguiente del archivo, con el tiempo RTP del
+  cuadro que entró, la marca de clave y el índice de simulcast; los bytes son los mismos en
+  memoria para todos. Obedece igual que el modo real: dynacast y `{type:"capas"}` apagan la
+  capa (libwebrtc deja de pasarle cuadros o le da bitrate cero); un pedido de cuadro clave
+  (PLI/FIR) o una capa que se prende salta al próximo cuadro clave del archivo de esa capa
+  (es el único caso en que se saltea contenido, hasta 2 s); si el control de congestión le
+  da menos de lo grabado, cambia a una tasa grabada más baja (y vuelve a subir) en el
+  próximo cuadro clave del loop, sin saltar. En la consola: «grabado: saltos a cuadro clave
+  N, cambios de tasa M; ritmo (desvío del período) p50/p95/máx» (cuánto se aparta el
+  intervalo entre cuadros entregados de 33 ms a 30 cps o 67 ms a 15); en el informe
+  `saltosClave`, `cambiosTasa`, `ritmoP95MsMax`, `ritmoMaxMs`. Solo VP8 y H.264 (lo que se
+  ofrece en el SDP es lo grabado). En este modo se decodifica el 5 % de lo recibido por
+  defecto (para ver que el retorno llega bien; el resto se recibe y se cuenta sin decodificar).
+- **Audio como voces** (todos los modos): el audio sintético es una voz con frases y respiros
+  (`--voz no`: el tono continuo de antes) y cada participante habla a su ritmo (unos 3–7 s de
+  cada 12–20 s, distinto en cada uno) y calla el resto (silencio digital; en los modos
+  compartido y grabado va el paquete Opus de silencio). `--hablan K`: de a K por vez, en
+  turnos de 6 s que rotan (todos los procesos y máquinas usan el mismo reloj);
+  `--hablan todos`: todos siempre. Así la sala no ve a todos hablando a la vez.
 - **Decodificar** (`--decodificar todo|nada|P%`): cuánto video recibido se decodifica de
-  verdad; el resto se recibe y se descarta (cuenta igual en bytes, pérdida, jitter).
+  verdad (todo, salvo en modo grabado: 5 %); el resto se recibe y se descarta (cuenta igual en bytes, pérdida, jitter).
 - **Varios procesos**: en macOS libwebrtc espera los sockets con `select()` (tope de 1024
   descriptores por proceso), así que hinchada reparte solo en procesos de hasta 150
   participantes (`--por-proceso`, `--procesos`). En Linux, 500 por proceso.

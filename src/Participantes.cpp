@@ -147,6 +147,8 @@ Participante::Pistas Participante::crearPistas(webrtc::PeerConnectionInterface* 
     // El audio primero (como el SDK y la página del invitado).
     if (g_.audio) {
         fuenteAudio_ = rtc::make_ref_counted<FuenteAudio>();
+        // Habla a su ritmo (o en su turno): la sala no ve a todos hablando a la vez.
+        fuenteAudio_->locutor(a_.indice, totalParticipantes(c_.o), c_.o.hablan);
         p.cidAudio = a_.identidad + "-microfono";
         auto pista = fab_.pcf()->CreateAudioTrack(p.cidAudio, fuenteAudio_.get());
         webrtc::RtpTransceiverInit init;
@@ -169,6 +171,7 @@ Participante::Pistas Participante::crearPistas(webrtc::PeerConnectionInterface* 
     }
     if (g_.video && !videos.empty()) {
         fuenteVideo_ = rtc::make_ref_counted<FuenteVideo>();
+        if (c_.grabado) fuenteVideo_->numero(a_.indice + 1); // la variante grabada con su número
         p.cidVideo = a_.identidad + "-camara";
         auto pista = fab_.pcf()->CreateVideoTrack(fuenteVideo_, p.cidVideo);
         // Uno o varios transceptores con la MISMA pista (las «capas» del gateway).
@@ -197,6 +200,7 @@ Participante::Pistas Participante::crearPistas(webrtc::PeerConnectionInterface* 
 rtc::scoped_refptr<webrtc::RtpTransceiverInterface> Participante::otroVideo(webrtc::PeerConnectionInterface* pc,
                                                                            const webrtc::RtpEncodingParameters& e, int fps) {
     auto fuente = rtc::make_ref_counted<FuenteVideo>();
+    if (c_.grabado) fuente->numero(a_.indice + 1);
     auto pista = fab_.pcf()->CreateVideoTrack(fuente, a_.identidad + "-camara-" + std::to_string(otrasFuentes_.size() + 2));
     webrtc::RtpTransceiverInit init;
     init.direction = webrtc::RtpTransceiverDirection::kSendOnly;

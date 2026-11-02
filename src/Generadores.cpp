@@ -92,7 +92,37 @@ bool GeneradorVideo::leerY4m(CuadroI420& c) {
     return false;
 }
 
+namespace {
+/// Va de 0 a 1 y vuelve a 0 mientras x va de 0 a 1.
+double triangulo(double x) {
+    x -= std::floor(x);
+    return 1 - std::abs(2 * x - 1);
+}
+} // namespace
+
 void GeneradorVideo::patron(std::int64_t n, CuadroI420& c) {
+    constexpr double kPi = 3.14159265358979323846;
+    if (periodo_ > 0) {
+        // Periódico (loop sin salto): todo es función de la fase en el loop.
+        const double fase = static_cast<double>(n % periodo_) / periodo_;
+        const int rangoX = std::min(texAncho_ - ancho_ - 1, 4 * periodo_ / 2 * ancho_ / 1280 + 1);
+        const int rangoY = std::min(texAlto_ - alto_ - 1, 2 * periodo_ / 2 * alto_ / 720 + 1);
+        const int dx = static_cast<int>(std::lround(triangulo(fase) * rangoX));
+        const int dy = static_cast<int>(std::lround(triangulo(fase + 0.25) * rangoY));
+        for (int yy = 0; yy < alto_; ++yy)
+            std::memcpy(&c.y[static_cast<std::size_t>(yy) * ancho_],
+                        &textura_[static_cast<std::size_t>(yy + dy) * texAncho_ + dx], static_cast<std::size_t>(ancho_));
+        std::fill(c.u.begin(), c.u.end(), static_cast<std::uint8_t>(128 + 40 * std::sin(2 * kPi * fase)));
+        std::fill(c.v.begin(), c.v.end(), static_cast<std::uint8_t>(128 + 40 * std::cos(2 * kPi * fase)));
+        const int lado = std::max(8, alto_ / 6);
+        const int rx = std::max(1, ancho_ - lado), ry = std::max(1, alto_ - lado);
+        const int bx = static_cast<int>(triangulo(fase) * rx), by = static_cast<int>(triangulo(2 * fase + 0.3) * ry);
+        for (int yy = by; yy < std::min(alto_, by + lado); ++yy)
+            std::memset(&c.y[static_cast<std::size_t>(yy) * ancho_ + bx], 235,
+                        static_cast<std::size_t>(std::min(lado, ancho_ - bx)));
+        dibujarNumero(c);
+        return;
+    }
     // La textura se desliza en diagonal (movimiento de cámara, ~2 px por cuadro).
     const int dx = static_cast<int>((n * 2) % (texAncho_ - ancho_));
     const int dy = static_cast<int>((n * 1) % (texAlto_ - alto_));
@@ -122,11 +152,46 @@ void GeneradorVideo::patron(std::int64_t n, CuadroI420& c) {
             std::memset(&c.y[static_cast<std::size_t>(yy) * ancho_ + b * celda], val,
                         static_cast<std::size_t>(std::min(celda, ancho_ - b * celda)));
     }
+    dibujarNumero(c);
+}
+
+void GeneradorVideo::dibujarNumero(CuadroI420& c) const {
+    if (numero_ < 0) return;
+    // Siete segmentos, blanco sobre negro, alto = 1/4 del cuadro: se lee en una grilla chica.
+    static const std::uint8_t kSegmentos[10] = {0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f};
+    const std::string texto = std::to_string(numero_);
+    const int h = std::max(10, alto_ / 4), w = h / 2, g = std::max(2, h / 9), sep = g * 2, borde = g * 2;
+    const int cajaAncho = borde * 2 + static_cast<int>(texto.size()) * (w + sep) - sep;
+    const int cajaAlto = borde * 2 + h;
+    const int x0 = std::max(2, ancho_ / 40), y0 = std::max(2, alto_ / 20);
+    auto rect = [&](int x, int y, int rw, int rh, std::uint8_t val) {
+        for (int yy = std::max(0, y); yy < std::min(alto_, y + rh); ++yy)
+            for (int xx = std::max(0, x); xx < std::min(ancho_, x + rw); ++xx) c.y[static_cast<std::size_t>(yy) * ancho_ + xx] = val;
+    };
+    rect(x0, y0, cajaAncho, cajaAlto, 16);
+    for (int yy = std::max(0, y0 / 2); yy < std::min(alto_ / 2, (y0 + cajaAlto) / 2); ++yy)
+        for (int xx = std::max(0, x0 / 2); xx < std::min(ancho_ / 2, (x0 + cajaAncho) / 2); ++xx) {
+            c.u[static_cast<std::size_t>(yy) * (ancho_ / 2) + xx] = 128;
+            c.v[static_cast<std::size_t>(yy) * (ancho_ / 2) + xx] = 128;
+        }
+    int x = x0 + borde;
+    const int y = y0 + borde, medio = h / 2;
+    for (char ch : texto) {
+        const std::uint8_t s = kSegmentos[ch - '0'];
+        if (s & 0x01) rect(x, y, w, g, 235);                          // a
+        if (s & 0x02) rect(x + w - g, y, g, medio, 235);              // b
+        if (s & 0x04) rect(x + w - g, y + medio, g, h - medio, 235);  // c
+        if (s & 0x08) rect(x, y + h - g, w, g, 235);                  // d
+        if (s & 0x10) rect(x, y + medio, g, h - medio, 235);          // e
+        if (s & 0x20) rect(x, y, g, medio, 235);                      // f
+        if (s & 0x40) rect(x, y + medio - g / 2, w, g, 235);          // g
+        x += w + sep;
+    }
 }
 
 // --- Audio ------------------------------------------------------------------------
 
-GeneradorAudio::GeneradorAudio(std::string wav) {
+GeneradorAudio::GeneradorAudio(std::string wav, bool voz) : voz_(voz) {
     if (!wav.empty()) {
         if (!leerWav(wav, wav_, error_)) wav_.clear();
         else if (wav_.empty()) error_ = "el .wav está vacío";
@@ -146,8 +211,40 @@ void GeneradorAudio::siguiente(std::int16_t* out) {
         }
         return;
     }
-    // 440 Hz + 660 Hz con un trémolo lento y ruido: −20 dBFS de RMS, más o menos.
     constexpr double kPi = 3.14159265358979323846;
+    if (voz_) {
+        // Una voz: fundamental de ~140 Hz con entonación, armónicos que caen (con un poco
+        // de «formante» en el 3.º y 4.º), sílabas a ~4,5 por segundo y frases de 1,6 a 3 s
+        // con un respiro de 0,35 s entre una y otra. Unos −20 dBFS mientras suena.
+        for (int i = 0; i < kMuestras10ms; ++i, ++t_) {
+            const double t = static_cast<double>(t_) / kTasa;
+            // Frases: largos que cambian (ciclo de 4 frases), cada una con su respiro.
+            static const double kFrases[4] = {2.2, 1.6, 3.0, 2.4};
+            double resto = std::fmod(t, 2.2 + 1.6 + 3.0 + 2.4 + 4 * 0.35);
+            double env = 0;
+            for (double f : kFrases) {
+                if (resto < f) {
+                    const double s = std::sin(2 * kPi * 4.5 * resto + 0.4);
+                    env = s > 0 ? std::pow(s, 0.6) : 0.15 * (1 + s); // sílabas con un piso
+                    break;
+                }
+                resto -= f;
+                if (resto < 0.35) break; // respiro
+                resto -= 0.35;
+            }
+            const double f0 = 140 * (1 + 0.12 * std::sin(2 * kPi * 0.6 * t) + 0.05 * std::sin(2 * kPi * 2.3 * t));
+            fase1_ += 2 * kPi * f0 / kTasa;
+            if (fase1_ > 2 * kPi) fase1_ -= 2 * kPi;
+            double v = 0;
+            static const double kArmonicos[8] = {1.0, 0.6, 0.55, 0.5, 0.25, 0.15, 0.1, 0.06};
+            for (int k = 0; k < 8; ++k) v += kArmonicos[k] * std::sin((k + 1) * fase1_);
+            const double ruido = (static_cast<int>(xorshift(ruido_) % 2001) - 1000) / 1000.0;
+            v = 0.18 * env * v + 0.015 * env * ruido;
+            out[i] = static_cast<std::int16_t>(std::clamp(v, -1.0, 1.0) * 32767);
+        }
+        return;
+    }
+    // 440 Hz + 660 Hz con un trémolo lento y ruido: −20 dBFS de RMS, más o menos.
     for (int i = 0; i < kMuestras10ms; ++i) {
         fase1_ += 2 * kPi * 440.0 / kTasa;
         fase2_ += 2 * kPi * 660.0 / kTasa;
@@ -157,6 +254,25 @@ void GeneradorAudio::siguiente(std::int16_t* out) {
         const double v = 0.09 * std::sin(fase1_) + 0.06 * std::sin(fase2_) + 0.01 * ruido;
         out[i] = static_cast<std::int16_t>(std::clamp(v, -1.0, 1.0) * 32767);
     }
+}
+
+bool hablando(int indice, int total, int k, std::int64_t ms) {
+    if (k < 0) return true;
+    if (k > 0) {
+        // Turnos de 6 s: en cada uno hablan K seguidos, y el turno siguiente los K siguientes.
+        total = std::max(total, 1);
+        if (k >= total) return true;
+        const std::int64_t turno = ms / 6000;
+        const std::int64_t inicio = (turno * k) % total;
+        return ((indice - inicio) % total + total) % total < k;
+    }
+    // Cada uno a su ritmo: un ciclo de 12–20 s con 3–7 s hablando, con su propio desfase.
+    std::uint32_t s = 0x9e3779b9u ^ static_cast<std::uint32_t>(indice * 2654435761u);
+    xorshift(s);
+    const std::int64_t ciclo = 12000 + xorshift(s) % 8000;
+    const std::int64_t habla = 3000 + xorshift(s) % 4000;
+    const std::int64_t fase = xorshift(s) % ciclo;
+    return (ms + fase) % ciclo < habla;
 }
 
 double nivelDbfs(const std::int16_t* m, std::size_t n, std::size_t canales) {

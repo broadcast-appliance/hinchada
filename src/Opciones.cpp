@@ -3,6 +3,8 @@
 // ============================================================================
 #include "Opciones.hpp"
 
+#include <filesystem>
+
 #include "Credenciales.hpp"
 #include "Plataforma.hpp"
 
@@ -183,6 +185,21 @@ bool aplicarPerfil(const json& j, Opciones& o, std::string& error) {
             else if (s == "nada" || s == "ninguno") o.decodificar = 0;
             else o.decodificar = std::clamp(std::atof(s.c_str()), 0.0, 100.0);
         } else if (k == "decodificar-audio") o.decodificarAudio = siNo(s, true);
+        else if (k == "grabado") o.grabadoArchivo = s;
+        else if (k == "clave-cada") o.claveCadaS = leerDuracion(s);
+        else if (k == "largo-grabado") o.largoGrabadoS = leerDuracion(s);
+        else if (k == "codecs-grabar") {
+            o.codecsGrabar.clear();
+            for (const auto& e : partir(s, ',')) o.codecsGrabar.push_back(e);
+        } else if (k == "numeros") o.numeros = std::max(0, std::atoi(s.c_str()));
+        else if (k == "codecs-numeros") {
+            o.codecsNumeros.clear();
+            for (const auto& e : partir(s, ',')) o.codecsNumeros.push_back(e);
+        } else if (k == "hablan") {
+            if (s == "todos" || s == "siempre") o.hablan = -1;
+            else if (s == "ritmo" || s == "auto") o.hablan = 0;
+            else o.hablan = std::max(0, std::atoi(s.c_str()));
+        } else if (k == "voz") o.voz = siNo(s, true);
         else if (k == "video-archivo") o.videoArchivo = s;
         else if (k == "audio-archivo") o.audioArchivo = s;
         else if (k == "prefijo") o.prefijo = s;
@@ -290,7 +307,7 @@ bool leerOpciones(int argc, char** argv, Opciones& o, std::string& error) {
     json cli = json::object();
     std::string perfil;
     int i = 1;
-    static const std::set<std::string> comandos = {"correr", "coordinar", "trabajar", "sonda", "clave", "token", "ayuda"};
+    static const std::set<std::string> comandos = {"correr", "coordinar", "trabajar", "sonda", "clave", "token", "grabar", "ayuda"};
     if (i < argc && argv[i][0] != '-') {
         o.comando = argv[i++];
         if (!comandos.count(o.comando)) {
@@ -362,9 +379,21 @@ bool leerOpciones(int argc, char** argv, Opciones& o, std::string& error) {
         g.cantidad = 2;
         o.grupos.push_back(g);
     }
-    if (o.modo != "real" && o.modo != "compartido") {
-        error = "modo: «real» o «compartido»";
+    if (o.modo != "real" && o.modo != "compartido" && o.modo != "grabado") {
+        error = "modo: «real», «compartido» o «grabado»";
         return false;
+    }
+    // En modo grabado lo que cuesta es decodificar: por defecto un poco, para ver que el
+    // retorno llega bien (lo demás se recibe y se cuenta sin decodificar).
+    if (o.decodificar < 0) o.decodificar = o.modo == "grabado" ? 5 : 100;
+    if (o.claveCadaS <= 0 || o.largoGrabadoS < o.claveCadaS) {
+        error = "--clave-cada tiene que ser positivo y no más que --largo-grabado";
+        return false;
+    }
+    if (!o.grabadoArchivo.empty()) {
+        std::error_code ec;
+        const auto abs = std::filesystem::absolute(o.grabadoArchivo, ec); // los trabajadores corren en otra carpeta
+        if (!ec) o.grabadoArchivo = abs.string();
     }
     if (o.servidor != "livekit" && o.servidor != "gateway") {
         error = "servidor: «livekit» o «gateway»";
@@ -405,6 +434,9 @@ json aJson(const Opciones& o) {
             {"modo", o.modo},
             {"decodificar", o.decodificar},
             {"decodificar-audio", o.decodificarAudio},
+            {"grabado", o.grabadoArchivo},
+            {"hablan", o.hablan < 0 ? std::string("todos") : std::to_string(o.hablan)},
+            {"voz", o.voz},
             {"video-archivo", o.videoArchivo},
             {"audio-archivo", o.audioArchivo},
             {"prefijo", o.prefijo},
@@ -466,6 +498,10 @@ USO
   hinchada clave guardar --credencial NOMBRE   guarda el secreto de LiveKit (cifrado; lo lee de la entrada)
   hinchada clave borrar --credencial NOMBRE
   hinchada token --api-key K --sala S --nombre ID   imprime un token (para probar a mano)
+  hinchada grabar [--grabado ARCHIVO] [--clave-cada 2s] [--largo-grabado 4s] [--codecs-grabar vp8,h264]
+                  [--numeros 40] [--codecs-numeros vp8]
+                                        codifica UNA VEZ las capas para --modo grabado (con el número
+                                        de cada invitado sobreimpreso en la tasa principal de cada capa)
 
 SERVIDOR
   --servidor livekit|gateway   (livekit)
@@ -488,11 +524,17 @@ PARTICIPANTES
   --suscribir todos|ninguno|N  a quiénes ve cada uno (todos)
   --vista WxH                  el tamaño que pide de cada video (stream adaptativo; auto = el publicado)
   --calidad 720p|360p          gateway: la que pide el operador
+  --hablan ritmo|todos|K       audio: cada uno habla a su ritmo (unos segundos sí, otros no),
+                               todos siempre, o de a K por vez en turnos de 6 s (ritmo)
+  --voz si|no                  el audio sintético es una voz con frases (si) o un tono continuo
   --perfil archivo.json        todo lo anterior y grupos con proporciones (ver la documentación)
 
 ESCALA
-  --modo real|compartido       real: cada uno codifica (CPU realista); compartido: una codificación por capa
-  --decodificar todo|nada|P%   cuánto video recibido se decodifica de verdad (todo)
+  --modo real|compartido|grabado
+                               real: cada uno codifica (CPU realista); compartido: una codificación por capa;
+                               grabado: nadie codifica, cada uno manda en loop lo de «hinchada grabar»
+  --grabado ARCHIVO            el de --modo grabado (grabado.hgr al lado del programa; si no está, se graba)
+  --decodificar todo|nada|P%   cuánto video recibido se decodifica de verdad (todo; 5% en modo grabado)
   --por-proceso N              participantes por proceso (macOS: 150; libwebrtc usa select() allí)
   --procesos N                 procesos locales (auto)
   --fabricas N                 PeerConnectionFactory por proceso (auto)
