@@ -19,6 +19,7 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,7 @@ struct StreamSalida {
     double perdidaPct = -1; ///< fraction_lost del servidor, en %
     std::string limitacion; ///< quality_limitation_reason (cpu, bandwidth…)
     std::uint32_t pli = 0, nack = 0; ///< en este intervalo
+    std::string codec;    ///< el negociado (etiquetaCodec: «H264 42e01f pm1», «VP8», «opus»…)
 };
 
 struct StreamEntrada {
@@ -54,6 +56,7 @@ struct StreamEntrada {
     double ocultamientoPct = 0;       ///< audio: muestras inventadas por pérdida / total
     bool cortado = false;             ///< audio: 200 ms o más sin nada, o video congelado
     bool decodifica = true;           ///< si no, se recibe y se descarta (--decodificar)
+    std::string codec;                ///< el negociado (etiquetaCodec)
 };
 
 struct MuestraParticipante {
@@ -67,6 +70,10 @@ struct MuestraParticipante {
     std::uint32_t reconexiones = 0;        ///< acumulado
     double unionMs = -1;                   ///< cuánto tardó en conectar (la primera vez)
     std::string error;                     ///< el último, legible
+    /// El códec de video negociado en cada sentido (de getStats: el codec de outbound-rtp
+    /// e inbound-rtp): lo que sube y lo que recibe del servidor (el retorno). Si hay más
+    /// de uno, separados por « + »; vacío si todavía no hay (o no hay video).
+    std::string codecSubida, codecBajada;
     std::vector<StreamSalida> salidas;
     std::vector<StreamEntrada> entradas;
 };
@@ -103,6 +110,9 @@ struct Totales {
     /// (ms; −1 sin dato). Entre trabajadores se toma el peor.
     double ritmoP50Ms = -1, ritmoP95Ms = -1, ritmoMaxMs = -1;
     std::int64_t sinRespuesta = 0; ///< participantes que no dieron muestra a tiempo (se usó la anterior)
+    /// Cuántos participantes suben / reciben video en cada códec (codecSubida/codecBajada
+    /// de cada uno; los que todavía no tienen no cuentan).
+    std::map<std::string, std::int64_t> codecsSubida, codecsBajada;
 
     void sumar(const MuestraParticipante& m);
     void sumar(const Totales& o);
@@ -163,6 +173,10 @@ MuestraSistema sistemaDeJson(const nlohmann::json& j);
 MuestraParticipante participanteDeJson(const nlohmann::json& j);
 StreamSalida salidaDeJson(const nlohmann::json& j);
 StreamEntrada entradaDeJson(const nlohmann::json& j);
+
+/// La etiqueta corta de un códec de getStats a partir del mimeType y el sdpFmtpLine:
+/// «H264 42e01f pm1» (profile-level-id y packetization-mode), «VP8», «VP9», «AV1», «opus»…
+std::string etiquetaCodec(const std::string& mimeType, const std::string& fmtp);
 
 /// Percentil `p` (0..100) de valores no negativos (los negativos no cuentan). −1 si no hay.
 double percentil(std::vector<double> v, double p);

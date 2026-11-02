@@ -38,6 +38,13 @@ std::string escapar(const std::string& s) {
     return o;
 }
 
+/// «H264 42e01f pm1 ×40, VP8 ×2» (o «-»).
+std::string listaCodecs(const std::map<std::string, std::int64_t>& m) {
+    std::string s;
+    for (const auto& [k, v] : m) s += (s.empty() ? "" : ", ") + k + " ×" + std::to_string(v);
+    return s.empty() ? "-" : s;
+}
+
 double redondo(double v, int dec = 2) {
     if (!std::isfinite(v)) return -1;
     const double f = std::pow(10.0, dec);
@@ -93,6 +100,8 @@ std::string Informe::consola(const Instantanea& s, int mostrar) {
               << " máx " << fmt("%.0f", t.ritmoMaxMs) << " ms";
         o << "\n";
     }
+    if (!t.codecsSubida.empty() || !t.codecsBajada.empty())
+        o << "               códec ↑ " << listaCodecs(t.codecsSubida) << "  ↓ " << listaCodecs(t.codecsBajada) << "\n";
     if (t.limitadosCpu + t.limitadosRed > 0)
         o << "               capas limitadas por CPU " << t.limitadosCpu << ", por red " << t.limitadosRed << "\n";
     std::snprintf(b, sizeof b, "   audio       %lld enviados, %lld recibidos  nivel %s dBFS  ocultamiento %.2f%%  cortados %lld\n",
@@ -169,6 +178,12 @@ void Informe::muestra(const Instantanea& s) {
     json linea = {{"t", s.t},          {"s", redondo(s.segundo, 1)}, {"fase", s.fase},
                   {"totales", aJson(s.totales)}, {"maquinas", maq},  {"servidor", s.servidor},
                   {"rttP95", s.rttP95}, {"participantes", ps}};
+    for (const MuestraParticipante& pa : s.participantes) {
+        if (pa.codecSubida.empty() && pa.codecBajada.empty()) continue;
+        auto& c = codecs_[pa.identidad];
+        if (!pa.codecSubida.empty()) c.first = pa.codecSubida;
+        if (!pa.codecBajada.empty()) c.second = pa.codecBajada;
+    }
     agregarArchivo(carpeta_ / "muestras.jsonl", linea.dump() + "\n");
 
     Punto p;
@@ -326,7 +341,27 @@ json Informe::resumen() const {
         for (const Punto& p : puntos_) c += p.tot.cambiosTasa;
         return c;
     }();
+    // Los códecs de video en el último segundo medido: cuántos participantes en cada uno.
+    r["codecsSubida"] = sel.back()->tot.codecsSubida;
+    r["codecsBajada"] = sel.back()->tot.codecsBajada;
     return r;
+}
+
+json Informe::codecs() const {
+    std::set<std::string> pedidos;
+    for (const Grupo& g : o_.grupos)
+        if (g.video) pedidos.insert(g.codec);
+    std::map<std::string, std::int64_t> subida, bajada;
+    json por = json::object();
+    for (const auto& [id, c] : codecs_) {
+        if (!c.first.empty()) ++subida[c.first];
+        if (!c.second.empty()) ++bajada[c.second];
+        por[id] = {{"subida", c.first}, {"bajada", c.second}};
+    }
+    return {{"pedido", std::vector<std::string>(pedidos.begin(), pedidos.end())},
+            {"subida", subida},
+            {"bajada", bajada},
+            {"porParticipante", por}};
 }
 
 // --- HTML ----------------------------------------------------------------------------
@@ -456,6 +491,16 @@ pre{white-space:pre-wrap;font-size:12px;color:var(--suave)}
     dato("CPU del servidor", r.value("cpuServidorPct", json(-1)), "%");
     dato("Entrada (prom.)", r.value("unionMs", json(-1)), "ms");
     o << "</div>";
+    {
+        const json c = codecs();
+        const auto lista = [](const json& m) {
+            std::map<std::string, std::int64_t> x;
+            for (const auto& [k, v] : m.items()) x[k] = v.get<std::int64_t>();
+            return listaCodecs(x);
+        };
+        o << "<p><small>Códec de video negociado (participantes): sube " << escapar(lista(c["subida"])) << "; recibe "
+          << escapar(lista(c["bajada"])) << ".</small></p>";
+    }
 
     o << "<h2>En el tiempo</h2>";
     o << grafico("Participantes", "", {serie("conectados", 0, [](const Punto& p) { return static_cast<double>(p.tot.conectados); }),
@@ -542,7 +587,7 @@ void Informe::terminar(const json& extra) {
     json notas = json::array();
     for (const auto& [s, t] : notas_) notas.push_back({{"s", s}, {"texto", t}});
     json j = {{"programa", "hinchada"}, {"inicio", inicio_},  {"perfil", aJson(o_)},
-              {"resumen", resumen()},   {"notas", notas},    {"series", series}};
+              {"resumen", resumen()},   {"codecs", codecs()}, {"notas", notas}, {"series", series}};
     for (const auto& [k, v] : extra.items()) j[k] = v;
     escribirArchivo(carpeta_ / "informe.json", j.dump(2) + "\n");
     escribirArchivo(carpeta_ / "informe.html", html());

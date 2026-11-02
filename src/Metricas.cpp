@@ -4,6 +4,7 @@
 #include "Metricas.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 
 namespace hinchada {
@@ -11,13 +12,13 @@ namespace hinchada {
 // Las claves del JSON son los nombres de los campos: el JSONL, el informe y lo que
 // viaja entre coordinador y trabajadores usan los mismos.
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(StreamSalida, pista, tipo, rid, activo, kbps, fps, fpsCodificados, ancho,
-                                                alto, rttMs, perdidaPct, limitacion, pli, nack)
+                                                alto, rttMs, perdidaPct, limitacion, pli, nack, codec)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(StreamEntrada, pista, de, tipo, kbps, fps, fpsDecodificados, ancho, alto,
                                                 paquetes, perdidos, jitterMs, congelamientos, nivelDb, ocultamientoPct,
-                                                cortado, decodifica)
+                                                cortado, decodifica, codec)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(MuestraParticipante, identidad, grupo, estado, subidaKbps, bajadaKbps,
                                                 rttMs, bweSalidaKbps, senalRttMs, dynacast, reconexiones, unionMs, error,
-                                                salidas, entradas)
+                                                codecSubida, codecBajada, salidas, entradas)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Totales, objetivo, conectados, conectando, caidos, fallidos, reconexiones,
                                                 subidaKbps, bajadaKbps, videoSubidaKbps, audioSubidaKbps,
                                                 videoBajadaKbps, audioBajadaKbps, videoSalidas, videoSalidasActivas,
@@ -28,7 +29,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Totales, objetivo, conectados, c
                                                 ocultamientoSuma, dynacast, limitadosCpu, limitadosRed,
                                                 senalEntradaKbps, senalSalidaKbps, unionMsSuma, unionN, saltosClave, cambiosTasa,
                                                 ritmoP50Ms, ritmoP95Ms, ritmoMaxMs,
-                                                sinRespuesta)
+                                                sinRespuesta, codecsSubida, codecsBajada)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(ProcesoVigilado, nombre, pid, cpuPct, nucleos, rssMb)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Interfaz, nombre, entradaMbps, salidaMbps)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(MuestraSistema, maquina, rol, nucleos, cpuPct, ramUsadaMb, ramTotalMb,
@@ -55,6 +56,8 @@ void Totales::sumar(const MuestraParticipante& m) {
         unionMsSuma += m.unionMs;
         ++unionN;
     }
+    if (!m.codecSubida.empty()) ++codecsSubida[m.codecSubida];
+    if (!m.codecBajada.empty()) ++codecsBajada[m.codecBajada];
     for (const StreamSalida& s : m.salidas) {
         if (s.tipo == "audio") {
             ++audioSalidas;
@@ -151,6 +154,36 @@ void Totales::sumar(const Totales& o) {
     ritmoP95Ms = std::max(ritmoP95Ms, o.ritmoP95Ms);
     ritmoMaxMs = std::max(ritmoMaxMs, o.ritmoMaxMs);
     sinRespuesta += o.sinRespuesta;
+    for (const auto& [k, v] : o.codecsSubida) codecsSubida[k] += v;
+    for (const auto& [k, v] : o.codecsBajada) codecsBajada[k] += v;
+}
+
+std::string etiquetaCodec(const std::string& mimeType, const std::string& fmtp) {
+    const std::size_t barra = mimeType.find('/');
+    std::string n = barra == std::string::npos ? mimeType : mimeType.substr(barra + 1);
+    if (n.empty()) return {};
+    std::string mayus = n;
+    for (char& c : mayus) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (mayus != "H264") return mayus == "OPUS" || mayus == "RED" ? n : mayus;
+    // «a=fmtp»: «clave=valor;clave=valor».
+    const auto valor = [&](const std::string& clave) {
+        std::size_t p = 0;
+        while (p < fmtp.size()) {
+            const std::size_t fin = std::min(fmtp.find(';', p), fmtp.size());
+            std::string par = fmtp.substr(p, fin - p);
+            while (!par.empty() && par.front() == ' ') par.erase(par.begin());
+            if (par.rfind(clave + "=", 0) == 0) return par.substr(clave.size() + 1);
+            p = fin + 1;
+        }
+        return std::string();
+    };
+    std::string e = "H264";
+    std::string pl = valor("profile-level-id");
+    for (char& c : pl) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (!pl.empty()) e += " " + pl;
+    const std::string pm = valor("packetization-mode");
+    e += " pm" + (pm.empty() ? std::string("0") : pm); // sin el parámetro, el modo es 0 (RFC 6184)
+    return e;
 }
 
 nlohmann::json aJson(const StreamSalida& s) { return s; }

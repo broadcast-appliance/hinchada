@@ -48,7 +48,9 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <deque>
+#include <set>
 
 namespace hinchada {
 namespace {
@@ -1087,6 +1089,26 @@ void EstadoStats::leer(const webrtc::RTCStatsReport& r, MuestraParticipante& m,
     };
     const auto tasa = [&](double d) { return dt > 0 ? d / dt : 0; };
     const bool hayDt = dt > 0.2;
+    // El códec negociado de cada stream (el «codec» que apunta cada outbound/inbound-rtp)
+    // y los de video de cada sentido (los que ya mandaron o recibieron algo).
+    const auto codecDe = [&](const webrtc::RTCStatsReport& rep, const absl::optional<std::string>& id) {
+        if (!id) return std::string();
+        const auto* c = rep.GetAs<webrtc::RTCCodecStats>(*id);
+        return c ? etiquetaCodec(c->mime_type.value_or(""), c->sdp_fmtp_line.value_or("")) : std::string();
+    };
+    std::set<std::string> subida, bajada;
+    // Une los de esta conexión con los que ya tiene la muestra (LiveKit v0: dos conexiones).
+    const auto unir = [](std::string& lista, std::set<std::string> nuevos) {
+        std::size_t p = 0;
+        while (p < lista.size()) {
+            const std::size_t fin = std::min(lista.find(" + ", p), lista.size());
+            nuevos.insert(lista.substr(p, fin - p));
+            p = fin + 3;
+        }
+        nuevos.erase(std::string());
+        lista.clear();
+        for (const auto& n : nuevos) lista += (lista.empty() ? "" : " + ") + n;
+    };
 
     // Transporte: lo que entra y sale de verdad (incluye RTCP, retransmisiones, DTLS…).
     for (const auto* tr : r.GetStatsOfType<webrtc::RTCTransportStats>()) {
@@ -1115,6 +1137,8 @@ void EstadoStats::leer(const webrtc::RTCStatsReport& r, MuestraParticipante& m,
         if (o->media_source_id)
             if (const auto* ms = r.GetAs<webrtc::RTCMediaSourceStats>(*o->media_source_id)) track = ms->track_identifier.value_or("");
         s.pista = pistaLocal(track);
+        s.codec = codecDe(r, o->codec_id);
+        if (s.tipo == "video" && o->bytes_sent.value_or(0) > 0) subida.insert(s.codec);
         const double b = delta(o->id(), &Previo::bytes,
                                static_cast<double>(o->bytes_sent.value_or(0) + o->header_bytes_sent.value_or(0)));
         const double fs = delta(o->id(), &Previo::cuadros, static_cast<double>(o->frames_sent.value_or(0)));
@@ -1145,6 +1169,8 @@ void EstadoStats::leer(const webrtc::RTCStatsReport& r, MuestraParticipante& m,
         const std::string track = in->track_identifier.value_or("");
         e.pista = pistaDeMid(in->mid.value_or(""), track);
         e.de = publicadorDe(e.pista);
+        e.codec = codecDe(r, in->codec_id);
+        if (e.tipo == "video" && in->packets_received.value_or(0) > 0) bajada.insert(e.codec);
         const double b = delta(in->id(), &Previo::bytes,
                                static_cast<double>(in->bytes_received.value_or(0) + in->header_bytes_received.value_or(0)));
         const double pq = delta(in->id(), &Previo::paquetes, static_cast<double>(in->packets_received.value_or(0)));
@@ -1179,6 +1205,8 @@ void EstadoStats::leer(const webrtc::RTCStatsReport& r, MuestraParticipante& m,
         }
         m.entradas.push_back(std::move(e));
     }
+    unir(m.codecSubida, std::move(subida));
+    unir(m.codecBajada, std::move(bajada));
 }
 
 webrtc::PeerConnectionInterface::RTCConfiguration configuracionPc(
@@ -1202,13 +1230,35 @@ void preferirCodec(webrtc::PeerConnectionFactoryInterface* pcf, webrtc::RtpTrans
     const auto caps = pcf->GetRtpSenderCapabilities(tipo);
     std::string buscado = codec;
     std::transform(buscado.begin(), buscado.end(), buscado.begin(), ::tolower);
-    std::vector<webrtc::RtpCodecCapability> primero, resto;
-    for (const auto& c : caps.codecs) {
+    const auto nombre = [](const webrtc::RtpCodecCapability& c) {
         std::string n = c.name;
         std::transform(n.begin(), n.end(), n.begin(), ::tolower);
-        (n == buscado ? primero : resto).push_back(c);
+        return n;
+    };
+    const auto param = [](const webrtc::RtpCodecCapability& c, const char* k) {
+        const auto it = c.parameters.find(k);
+        return it == c.parameters.end() ? std::string() : it->second;
+    };
+    // H.264: exactamente «constrained baseline» 42e01f con packetization-mode 1 (el que
+    // prefiere el gateway y el del grabado); los otros perfiles van después, con el
+    // resto. Si no está ese, cualquier H.264.
+    const auto exacto = [&](const webrtc::RtpCodecCapability& c) {
+        return buscado != "h264" || (param(c, "profile-level-id") == "42e01f" && param(c, "packetization-mode") == "1");
+    };
+    bool hayExacto = false;
+    for (const auto& c : caps.codecs)
+        if (nombre(c) == buscado && exacto(c)) hayExacto = true;
+    std::vector<webrtc::RtpCodecCapability> primero, resto;
+    for (const auto& c : caps.codecs) (nombre(c) == buscado && (!hayExacto || exacto(c)) ? primero : resto).push_back(c);
+    if (primero.empty()) {
+        // Sin codificador de ese codec en esta máquina (H.264 en Linux y en Windows fuera
+        // del modo grabado): libwebrtc usa el primero que tenga (VP8). Se avisa una vez.
+        static std::atomic<bool> avisado{false};
+        if (tipo == cricket::MEDIA_TYPE_VIDEO && !avisado.exchange(true))
+            std::fprintf(stderr, "hinchada: no hay codificador %s en esta máquina: el video sale en el que haya (VP8)\n",
+                         codec.c_str());
+        return;
     }
-    if (primero.empty()) return;
     primero.insert(primero.end(), resto.begin(), resto.end());
     t->SetCodecPreferences(primero);
 }

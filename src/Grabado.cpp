@@ -554,6 +554,26 @@ std::shared_ptr<Reproductor> Reproductor::abrir(const Opciones& o, std::string& 
         error.clear();
         if (!grabar(o, error) || !d.g.cargar(ruta, error)) return nullptr;
     }
+    // Uno grabado antes sin las variantes con número de un codec que se pide con número y
+    // que esta máquina sabe grabar (los de antes de 2026-11-02: el número solo en VP8, y
+    // ahora va H.264 por omisión): se graba de nuevo, una vez.
+    if (o.numeros > 0) {
+        const auto formatos = codificadoresDeVideo()->GetSupportedFormats();
+        std::string falta;
+        for (const std::string& codec : o.codecsNumeros) {
+            if (!contiene(o.codecsGrabar, codec) || !formatoPara(formatos, codec)) continue;
+            bool hay = false;
+            for (const auto& p : d.g.pistas)
+                if (p.numero >= 0 && mayus(p.codec) == mayus(codec)) hay = true;
+            if (!hay) falta += (falta.empty() ? "" : ", ") + mayus(codec);
+        }
+        if (!falta.empty()) {
+            std::printf("hinchada: %s no tiene el número de cada invitado en %s; lo grabo de nuevo\n", ruta.c_str(),
+                        falta.c_str());
+            d.g = Grabacion();
+            if (!grabar(o, error) || !d.g.cargar(ruta, error)) return nullptr;
+        }
+    }
     for (const auto& p : d.g.pistas) {
         std::vector<rtc::scoped_refptr<webrtc::EncodedImageBuffer>> bs;
         bs.reserve(p.cuadros.size());

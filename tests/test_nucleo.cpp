@@ -239,8 +239,11 @@ static void metricas() {
     e.perdidos = 10;
     e.nivelDb = -20;
     a.entradas.push_back(e);
+    a.codecSubida = "H264 42e01f pm1";
+    a.codecBajada = "VP8";
     Totales t;
     t.sumar(a);
+    CHEQUEAR(t.codecsSubida.size() == 1 && t.codecsSubida["H264 42e01f pm1"] == 1 && t.codecsBajada["VP8"] == 1);
     CHEQUEAR(t.conectados == 1 && t.capas[2] == 0 && t.capas[0] == 1 && t.capasTotal[2] == 1);
     CHEQUEAR(std::fabs(t.perdidaPct() - 10) < 1e-9 && std::fabs(t.nivelMedio() + 20) < 1e-9);
     Totales u;
@@ -250,8 +253,16 @@ static void metricas() {
     // Ida y vuelta por JSON (lo que viaja del trabajador al coordinador).
     const Totales v = totalesDeJson(aJson(u));
     CHEQUEAR(v.conectados == 2 && v.capas[0] == 2);
+    CHEQUEAR(v.codecsSubida.at("H264 42e01f pm1") == 2 && v.codecsBajada.at("VP8") == 2);
     const MuestraParticipante b = participanteDeJson(aJson(a, true));
     CHEQUEAR(b.salidas.size() == 2 && b.entradas.size() == 1 && b.salidas[0].rid == "f");
+    CHEQUEAR(b.codecSubida == "H264 42e01f pm1" && b.codecBajada == "VP8");
+    // La etiqueta del códec negociado (getStats: mimeType + sdpFmtpLine).
+    CHEQUEAR(etiquetaCodec("video/H264", "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f") ==
+             "H264 42e01f pm1");
+    CHEQUEAR(etiquetaCodec("video/H264", "profile-level-id=640C1F") == "H264 640c1f pm0");
+    CHEQUEAR(etiquetaCodec("video/VP8", "") == "VP8" && etiquetaCodec("audio/opus", "minptime=10") == "opus");
+    CHEQUEAR(etiquetaCodec("", "").empty());
     CHEQUEAR(std::fabs(percentil({1, 2, 3, 4, 5}, 50) - 3) < 1e-9 && percentil({-1}, 50) < 0);
 }
 

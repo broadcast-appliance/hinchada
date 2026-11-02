@@ -71,7 +71,7 @@ v1.13.11) y el comportamiento del SDK de JavaScript 2.23 (protocolo de cliente 1
   (`/rtc`, dos PeerConnection: publicador y suscriptor), como el SDK. `--camino v0|v1` lo fija.
 - **Publica** con `AddTrackRequest` + transceptor sendonly. Video con las capas de simulcast
   del SDK: para 720p, `q` 320×180 a 160 kbps y 20 fps, `h` 640×360 a 450 kbps y 20 fps, `f`
-  1280×720 a 1,7 Mbps y 30 fps (VP8 por defecto). Audio Opus a 48 kbps con RED primero.
+  1280×720 a 1,7 Mbps y 30 fps (H.264 por defecto: ver «El códec»). Audio Opus a 48 kbps con RED primero.
 - **Dynacast**: `SubscribedQualityUpdate` apaga y prende las capas que nadie mira
   (`encodings[].active`). Se ve en «capas activas».
 - **Stream adaptativo**: por cada video recibido pide el tamaño en que lo ve (`--vista`,
@@ -122,6 +122,17 @@ Atajos de la línea de comandos: `--participantes N --publicadores N|P% --solo-a
 (el resto solo mira), `--video 720p|WxH@fps|archivo.y4m`, `--audio si|no|archivo.wav`,
 `--simulcast`, `--codec`, `--suscribir`, `--vista`. `hinchada ayuda` muestra todo.
 
+### El códec
+
+Por defecto el video va en **H.264 «constrained baseline»** (`profile-level-id=42e01f`,
+`packetization-mode=1`), el que prefiere el gateway (lo codifica y decodifica por hardware:
+VideoToolbox en la Mac, Media Foundation en Windows): en la oferta va ese primero (los otros
+perfiles de H.264 y VP8 quedan detrás, por si el servidor no lo acepta). `--codec vp8` (o
+`vp9`, `av1`) para comparar. El H.264 de hinchada sale de VideoToolbox: en la Mac hay en los
+tres modos; en Linux y Windows la libwebrtc que usamos no trae H.264 (sin OpenH264), así que
+ahí el video sale en VP8 y se avisa al arrancar («no hay codificador h264 en esta máquina»).
+Qué quedó negociado de verdad lo dice el informe, en cada sentido (abajo, «Lo que queda»).
+
 El video sale de un patrón en movimiento que cuesta codificar como una cámara (o de un
 `.y4m` propio: `ffmpeg -i video.mp4 -pix_fmt yuv420p video.y4m`); el audio, de un tono con
 ruido o de un `.wav`. Nada suena por los parlantes: el audio recibido se decodifica y se mide.
@@ -149,10 +160,14 @@ ruido o de un `.wav`. Nada suena por los parlantes: el audio recibido se decodif
   cuadros de cada cara al ponerse al día (2026-11-02). El patrón es periódico (la cámara va y vuelve, la caja rebota y el
   color da la vuelta justo en el largo del loop): la vuelta no se nota. La tasa principal de
   cada capa se graba además con el **número de cada invitado** sobreimpreso, grande, arriba
-  a la izquierda (`--numeros 40` variantes, en `--codecs-numeros vp8`); el invitado N manda
+  a la izquierda (`--numeros 40` variantes, en `--codecs-numeros vp8,h264`); el invitado N manda
   la variante N (si hay más invitados que variantes, se repiten); las tasas bajas, las que
   se usan cuando la red no da, son comunes, sin número. Audio: Opus a 48 kbps en paquetes
   de 20 ms, de una voz sintética (sílabas, frases, respiros) y paquetes de silencio.
+  El grabado no va en el paquete (pesa ~200 MB con los números en los dos codecs): se graba
+  en la primera corrida en modo grabado (o con `hinchada grabar`), unos minutos. Uno grabado
+  antes de 2026-11-02 (el número solo en VP8) se graba de nuevo solo, una vez, al ver que le
+  falta el número en H.264.
 
   Al publicar, el «codificador» de cada participante es de paso: libwebrtc le sigue pasando
   cuadros a su hora (cuadros vacíos, sin píxeles: nada se genera ni se escala) y por cada
@@ -216,6 +231,18 @@ esos números son del probador, no del servidor.
 Carpeta de salida (`--salida`, por defecto `hinchada-<fecha>`): `muestras.jsonl` (una línea
 por segundo, `--detalle` agrega cada stream), `informe.json` (resumen + series) e
 `informe.html`.
+
+El códec de video **negociado** (de las estadísticas de libwebrtc: el `codec` de cada
+outbound-rtp e inbound-rtp, con su `mimeType` y `sdpFmtpLine`), en etiquetas cortas como
+`H264 42e01f pm1` o `VP8`:
+
+- `informe.json` → `codecs`: `pedido` (lo de `--codec`), `subida` y `bajada` (cuántos
+  participantes suben / reciben del servidor —el retorno— en cada códec) y
+  `porParticipante` (`{"carga-0001": {"subida": "H264 42e01f pm1", "bajada": "H264 42e01f pm1"}}`).
+  En `resumen`, `codecsSubida` y `codecsBajada`: lo mismo en el último segundo medido.
+- `muestras.jsonl`: `codecSubida` y `codecBajada` de cada participante, `codecsSubida` y
+  `codecsBajada` en los totales, y `codec` en cada stream (con `--detalle`).
+- Consola: «códec ↑ H264 42e01f pm1 ×40  ↓ H264 42e01f pm1 ×40».
 
 ## El secreto
 

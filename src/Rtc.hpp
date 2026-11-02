@@ -240,7 +240,9 @@ class EstadoStats {
 webrtc::PeerConnectionInterface::RTCConfiguration configuracionPc(
     const std::vector<webrtc::PeerConnectionInterface::IceServer>& ice, bool soloRelay);
 
-/// Pone `codec` (y sus rtx) primero en las preferencias del transceptor.
+/// Pone `codec` primero en las preferencias del transceptor (H.264: el 42e01f con
+/// packetization-mode 1 primero; los otros perfiles, con el resto). Si esta máquina no
+/// tiene ese codec, no toca nada (y avisa una vez).
 void preferirCodec(webrtc::PeerConnectionFactoryInterface* pcf, webrtc::RtpTransceiverInterface* t,
                    cricket::MediaType tipo, const std::string& codec);
 

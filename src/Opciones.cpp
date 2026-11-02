@@ -499,7 +499,7 @@ USO
   hinchada clave borrar --credencial NOMBRE
   hinchada token --api-key K --sala S --nombre ID   imprime un token (para probar a mano)
   hinchada grabar [--grabado ARCHIVO] [--clave-cada 4s] [--largo-grabado 4s] [--codecs-grabar vp8,h264]
-                  [--numeros 40] [--codecs-numeros vp8]
+                  [--numeros 40] [--codecs-numeros vp8,h264]
                                         codifica UNA VEZ las capas para --modo grabado (con el número
                                         de cada invitado sobreimpreso en la tasa principal de cada capa)
 
@@ -520,7 +520,8 @@ PARTICIPANTES
                                el resto solo mira (suscriptores)
   --video 720p|360p|WxH@fps|archivo.y4m   (720p)   --audio si|no|archivo.wav
   --simulcast si|no            (si: capas q/h/f como el SDK oficial)
-  --codec vp8|h264|vp9|av1     (vp8)
+  --codec h264|vp8|vp9|av1     (h264: constrained baseline 42e01f, packetization-mode=1; donde
+                               no hay codificador H.264 —Linux, Windows en modo real— va vp8)
   --suscribir todos|ninguno|N  a quiénes ve cada uno (todos)
   --vista WxH                  el tamaño que pide de cada video (stream adaptativo; auto = el publicado)
   --calidad 720p|360p          gateway: la que pide el operador

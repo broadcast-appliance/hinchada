@@ -50,6 +50,10 @@ class Informe {
     static std::string consola(const Instantanea& s, int mostrar);
     /// El resumen de la parte medida (fase «midiendo»; si no hubo, todo).
     nlohmann::json resumen() const;
+    /// Los códecs de video negociados en cada sentido (la clave «codecs» de informe.json):
+    /// «pedido» (la opción --codec), «subida» y «bajada» (cuántos participantes en cada
+    /// códec) y «porParticipante» (identidad -> {subida, bajada}).
+    nlohmann::json codecs() const;
     std::string html() const;
 
    private:
@@ -70,6 +74,8 @@ class Informe {
     std::filesystem::path carpeta_;
     std::vector<Punto> puntos_;
     std::vector<std::pair<double, std::string>> notas_;
+    /// El último códec de video visto de cada participante: identidad -> (subida, bajada).
+    std::map<std::string, std::pair<std::string, std::string>> codecs_;
     std::int64_t inicio_ = 0;
 };
 

@@ -30,7 +30,10 @@ struct Grupo {
     bool audio = true;
     int ancho = 1280, alto = 720, fps = 30;
     bool simulcast = true;
-    std::string codec = "vp8";
+    /// H.264 «constrained baseline» (42e01f, packetization-mode 1): el que prefiere el gateway
+    /// (VideoToolbox / Media Foundation). Donde no hay codificador H.264 (Linux, Windows en
+    /// modo real) va VP8 y se avisa. «vp8» sigue para comparar.
+    std::string codec = "h264";
     /// "todos", "ninguno" o un número (cuántos publicadores ve cada uno).
     std::string suscribir = "todos";
     /// Lo que pide ver de cada video (stream adaptativo): 0×0 = el tamaño publicado.
@@ -70,7 +73,7 @@ struct Opciones {
     double largoGrabadoS = 4;      ///< grabar: cuánto dura el loop (el patrón es periódico: no se nota la vuelta)
     std::vector<std::string> codecsGrabar = {"vp8", "h264"};
     int numeros = 40;              ///< grabar: invitados con su número sobreimpreso (0: ninguno)
-    std::vector<std::string> codecsNumeros = {"vp8"}; ///< grabar: en qué codecs van las variantes con número
+    std::vector<std::string> codecsNumeros = {"vp8", "h264"}; ///< grabar: en qué codecs van las variantes con número
     int hablan = 0;                ///< audio: −1 todos siempre; 0 cada uno a su ritmo; K de a K por vez
     bool voz = true;               ///< audio sintético: una voz con frases (si no, un tono continuo)
     bool decodificarAudio = true;
