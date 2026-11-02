@@ -66,7 +66,7 @@ struct Opciones {
     std::string modo = "real";     ///< real (cada uno codifica) | compartido (una codificación por capa) | grabado (bytes ya codificados en loop)
     double decodificar = -1;       ///< % de los videos recibidos que se decodifican (−1: 100, o 5 en modo grabado)
     std::string grabadoArchivo;    ///< modo grabado y «grabar»: el archivo (vacío: grabado.hgr al lado del programa)
-    double claveCadaS = 2;         ///< grabar: un cuadro clave cada tanto
+    double claveCadaS = 4;         ///< grabar: un cuadro clave cada tanto (uno por loop: ver README)
     double largoGrabadoS = 4;      ///< grabar: cuánto dura el loop (el patrón es periódico: no se nota la vuelta)
     std::vector<std::string> codecsGrabar = {"vp8", "h264"};
     int numeros = 40;              ///< grabar: invitados con su número sobreimpreso (0: ninguno)

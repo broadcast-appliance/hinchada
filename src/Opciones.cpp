@@ -498,7 +498,7 @@ USO
   hinchada clave guardar --credencial NOMBRE   guarda el secreto de LiveKit (cifrado; lo lee de la entrada)
   hinchada clave borrar --credencial NOMBRE
   hinchada token --api-key K --sala S --nombre ID   imprime un token (para probar a mano)
-  hinchada grabar [--grabado ARCHIVO] [--clave-cada 2s] [--largo-grabado 4s] [--codecs-grabar vp8,h264]
+  hinchada grabar [--grabado ARCHIVO] [--clave-cada 4s] [--largo-grabado 4s] [--codecs-grabar vp8,h264]
                   [--numeros 40] [--codecs-numeros vp8]
                                         codifica UNA VEZ las capas para --modo grabado (con el número
                                         de cada invitado sobreimpreso en la tasa principal de cada capa)

@@ -142,8 +142,11 @@ ruido o de un `.wav`. Nada suena por los parlantes: el audio recibido se decodif
   (q 320×180@20, h 640×360@20, f 1280×720@30), para el gateway la alta 720p30 (y sus topes de
   360p y 180p) y la baja 180p15, cada una en tres a cinco tasas (de 1,7 Mbps a 500 kbps la de
   720p), en VP8 y H.264 (VideoToolbox, «constrained baseline» 42e01f; en Linux y Windows solo
-  VP8), con un cuadro clave cada 2 s (`--clave-cada`) en un loop de 4 s (`--largo-grabado`)
-  que empieza en uno. El patrón es periódico (la cámara va y vuelve, la caja rebota y el
+  VP8), con un cuadro clave por loop (`--clave-cada 4s`) en un loop de 4 s (`--largo-grabado`)
+  que empieza en uno. Una cámara de verdad no manda cuadros clave periódicos (solo cuando se
+  los piden): cada uno tarda en salir (pesa varias veces un cuadro común) y los de atrás
+  llegan juntos; con uno cada 2 s, la grilla de personas del gateway perdía ~1,5 % de los
+  cuadros de cada cara al ponerse al día (2026-11-02). El patrón es periódico (la cámara va y vuelve, la caja rebota y el
   color da la vuelta justo en el largo del loop): la vuelta no se nota. La tasa principal de
   cada capa se graba además con el **número de cada invitado** sobreimpreso, grande, arriba
   a la izquierda (`--numeros 40` variantes, en `--codecs-numeros vp8`); el invitado N manda
