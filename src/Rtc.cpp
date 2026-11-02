@@ -1251,8 +1251,8 @@ void preferirCodec(webrtc::PeerConnectionFactoryInterface* pcf, webrtc::RtpTrans
     std::vector<webrtc::RtpCodecCapability> primero, resto;
     for (const auto& c : caps.codecs) (nombre(c) == buscado && (!hayExacto || exacto(c)) ? primero : resto).push_back(c);
     if (primero.empty()) {
-        // Sin codificador de ese codec en esta máquina (H.264 en Linux y en Windows fuera
-        // del modo grabado): libwebrtc usa el primero que tenga (VP8). Se avisa una vez.
+        // Sin codificador de ese codec en esta máquina (H.264 en Linux y en Windows, en
+        // todos los modos): libwebrtc usa el primero que tenga (VP8). Se avisa una vez.
         static std::atomic<bool> avisado{false};
         if (tipo == cricket::MEDIA_TYPE_VIDEO && !avisado.exchange(true))
             std::fprintf(stderr, "hinchada: no hay codificador %s en esta máquina: el video sale en el que haya (VP8)\n",

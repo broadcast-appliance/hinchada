@@ -521,7 +521,7 @@ PARTICIPANTES
   --video 720p|360p|WxH@fps|archivo.y4m   (720p)   --audio si|no|archivo.wav
   --simulcast si|no            (si: capas q/h/f como el SDK oficial)
   --codec h264|vp8|vp9|av1     (h264: constrained baseline 42e01f, packetization-mode=1; donde
-                               no hay codificador H.264 —Linux, Windows en modo real— va vp8)
+                               no hay codificador H.264 —Linux, Windows— va vp8)
   --suscribir todos|ninguno|N  a quiénes ve cada uno (todos)
   --vista WxH                  el tamaño que pide de cada video (stream adaptativo; auto = el publicado)
   --calidad 720p|360p          gateway: la que pide el operador

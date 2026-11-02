@@ -31,8 +31,8 @@ struct Grupo {
     int ancho = 1280, alto = 720, fps = 30;
     bool simulcast = true;
     /// H.264 «constrained baseline» (42e01f, packetization-mode 1): el que prefiere el gateway
-    /// (VideoToolbox / Media Foundation). Donde no hay codificador H.264 (Linux, Windows en
-    /// modo real) va VP8 y se avisa. «vp8» sigue para comparar.
+    /// (VideoToolbox / Media Foundation). Donde no hay codificador H.264 (Linux, Windows: la
+    /// libwebrtc sin OpenH264) va VP8 y se avisa. «vp8» sigue para comparar.
     std::string codec = "h264";
     /// "todos", "ninguno" o un número (cuántos publicadores ve cada uno).
     std::string suscribir = "todos";
