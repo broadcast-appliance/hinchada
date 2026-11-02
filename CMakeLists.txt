@@ -10,6 +10,14 @@
 #   Windows: clang-cl o MSVC con CRT estática (/MT), como libwebrtc.
 # ============================================================================
 cmake_minimum_required(VERSION 3.24)
+# ccache si está en el PATH (también en los contenedores de tools/: volumen hinchada-ccache).
+# Si no está, se compila igual; un launcher fijado a mano manda.
+find_program(HINCHADA_CCACHE ccache)
+if(HINCHADA_CCACHE AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+    set(CMAKE_C_COMPILER_LAUNCHER "${HINCHADA_CCACHE}")
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${HINCHADA_CCACHE}")
+    set(CMAKE_OBJCXX_COMPILER_LAUNCHER "${HINCHADA_CCACHE}")
+endif()
 if(WIN32)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
