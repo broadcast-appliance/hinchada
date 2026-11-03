@@ -29,6 +29,37 @@ struct CuadroI420 {
     std::vector<std::uint8_t> y, u, v; ///< planos sin relleno (stride = ancho y ancho/2)
 };
 
+/// El rótulo de una capa de video: su definición en números grandes en el centro del
+/// cuadro («720p») y, abajo y más chico, el detalle que se le pase (p. ej.
+/// «1280x720 30fps»). Así, mirando la grilla de la sala, se ve qué capa del simulcast
+/// llega a cada celda (y si al agrandar al que habla sube a la alta).
+/// Se dibuja UNA vez (en el constructor, a la medida del cuadro); estampar() solo copia
+/// la caja ya dibujada (unas filas de memcpy y el gris en el color): barato por cuadro.
+/// La caja ocupa siempre la misma fracción del cuadro (del 28 al 72 % del ancho y del 30
+/// al 70 % del alto): si una capa sale de achicar un cuadro que ya traía su rótulo, el
+/// propio lo tapa entero. No pisa el número del invitado (arriba a la izquierda).
+class RotuloCapa {
+   public:
+    RotuloCapa() = default;
+    RotuloCapa(int ancho, int alto, const std::string& detalle);
+    bool vacio() const { return caja_.empty(); }
+    /// Si se dibujó para este cuadro y este detalle (si no, hay que armar otro).
+    bool es(int ancho, int alto, const std::string& detalle) const {
+        return ancho == ancho_ && alto == alto_ && detalle == detalle_;
+    }
+    /// Lo copia en un cuadro I420 de `ancho_`×`alto_` (con sus strides).
+    void estampar(std::uint8_t* y, int strideY, std::uint8_t* u, int strideU, std::uint8_t* v, int strideV) const;
+    void estampar(CuadroI420& c) const;
+    /// El detalle de siempre: «1280x720 30fps» (y « 1700k» si `kbps` > 0).
+    static std::string detalle(int ancho, int alto, int fps, int kbps = 0);
+
+   private:
+    int ancho_ = 0, alto_ = 0;
+    std::string detalle_;
+    int x0_ = 0, y0_ = 0, w_ = 0, h_ = 0; ///< la caja (x0_, y0_, w_ y h_ pares)
+    std::vector<std::uint8_t> caja_;      ///< el plano Y de la caja (w_ × h_)
+};
+
 class GeneradorVideo {
    public:
     /// `y4m` vacío = patrón. Con archivo, `ancho`/`alto` salen del archivo.
@@ -45,8 +76,11 @@ class GeneradorVideo {
     void periodico(int cuadros) { periodo_ = cuadros; }
     /// Un número grande arriba a la izquierda (el del invitado); −1: ninguno.
     void numero(int n) { numero_ = n; }
+    /// El rótulo de la definición en el centro (RotuloCapa) con este detalle; vacío: sin rótulo.
+    void rotulo(const std::string& detalle) { rotulo_ = detalle.empty() ? RotuloCapa() : RotuloCapa(ancho_, alto_, detalle); }
 
    private:
+    RotuloCapa rotulo_;
     void patron(std::int64_t n, CuadroI420& c);
     void dibujarNumero(CuadroI420& c) const;
     int periodo_ = 0, numero_ = -1;

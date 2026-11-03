@@ -212,6 +212,10 @@ static void opciones() {
     CHEQUEAR(o.grupos[0].cantidad == 3 && o.grupos[0].video && o.grupos[1].cantidad == 2 && !o.grupos[1].video);
     CHEQUEAR(o.grupos[2].cantidad == 5 && o.grupos[2].vistaAncho == 320);
     CHEQUEAR(std::fabs(o.duracionS - 90) < 1e-9 && o.vigilar.size() == 2);
+    CHEQUEAR(o.rotuloCapa); // prendido por omisión
+    const char* sinRotulo[] = {"hinchada", "--rotulo-capa", "no"};
+    Opciones o3;
+    CHEQUEAR(leerOpciones(3, const_cast<char**>(sinRotulo), o3, err) && !o3.rotuloCapa);
     // El secreto no se acepta por línea de comandos.
     const char* malo[] = {"hinchada", "--secreto", "x"};
     Opciones o2;
@@ -274,6 +278,30 @@ static void generadores() {
     CuadroI420 d;
     g.cuadro(1, d);
     CHEQUEAR(c.y != d.y); // se mueve
+    // El rótulo de la capa: una caja negra en el centro con la definición en blanco, sin
+    // color, y no toca nada fuera de la caja (28–72 % del ancho, 30–70 % del alto).
+    for (const auto& [w, h] : {std::pair{1280, 720}, std::pair{640, 360}, std::pair{320, 180}}) {
+        GeneradorVideo sin(w, h), con(w, h);
+        con.rotulo(RotuloCapa::detalle(w, h, 30, 1700));
+        CuadroI420 a, b;
+        sin.cuadro(5, a);
+        con.cuadro(5, b);
+        const auto adentro = [&](int x, int y) {
+            return x >= w * 28 / 100 - 1 && x <= w * 72 / 100 + 1 && y >= h * 30 / 100 - 1 && y <= h * 70 / 100 + 1;
+        };
+        bool fuera = true, blanco = false, negro = false;
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                const std::uint8_t v = b.y[static_cast<std::size_t>(y) * w + x];
+                if (!adentro(x, y)) fuera = fuera && v == a.y[static_cast<std::size_t>(y) * w + x];
+                else if (v == 235) blanco = true;
+                else if (v == 16) negro = true;
+            }
+        CHEQUEAR(fuera && blanco && negro);
+        CHEQUEAR(b.u[static_cast<std::size_t>(h / 4) * (w / 2) + w / 4] == 128 && b.v[static_cast<std::size_t>(h / 4) * (w / 2) + w / 4] == 128);
+    }
+    CHEQUEAR(RotuloCapa::detalle(640, 360, 20) == "640x360 20fps" && RotuloCapa::detalle(1280, 720, 30, 1700) == "1280x720 30fps 1700k");
+    CHEQUEAR(RotuloCapa(16, 9, "x").vacio()); // demasiado chico: nada
     GeneradorAudio a("", false); // el tono continuo
     std::int16_t m[GeneradorAudio::kMuestras10ms];
     a.siguiente(m);
@@ -383,6 +411,7 @@ static void grabacion() {
     pista("VP8", 1280, 720, 30, 800);
     pista("VP8", 320, 180, 15, 150);
     pista("H264", 1280, 720, 30, 1500);
+    g.rotulo = true;
     CuadroGrabado a;
     a.desde = 0;
     a.largo = 2;
@@ -392,8 +421,10 @@ static void grabacion() {
     CHEQUEAR(g.guardar(ruta, err));
     Grabacion h;
     CHEQUEAR(h.cargar(ruta, err));
+    Grabacion indice;
+    CHEQUEAR(indice.cargar(ruta, err, /*soloIndice=*/true) && indice.datos.empty() && indice.pistas.size() == 4 && indice.rotulo);
     std::filesystem::remove(ruta);
-    CHEQUEAR(h.pistas.size() == 4 && h.audio.size() == 1 && h.datos == g.datos);
+    CHEQUEAR(h.pistas.size() == 4 && h.audio.size() == 1 && h.datos == g.datos && h.rotulo);
     CHEQUEAR(h.pistas[0].cuadros[2].clave && !h.pistas[0].cuadros[1].clave);
     CHEQUEAR(h.pistas[0].proximaClave(1) == 2 && h.pistas[0].proximaClave(3) == 0);
     const PistaGrabada* p = h.elegir("vp8", 720, 30, 1700);

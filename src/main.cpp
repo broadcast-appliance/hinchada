@@ -171,8 +171,9 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (o.salida.empty()) o.salida = carpetaPorDefecto();
-    // Modo grabado sin el archivo: se graba acá, una vez, antes de repartir en procesos.
-    if (o.modo == "grabado" && !std::filesystem::exists(rutaGrabado(o)) && !grabar(o, err)) {
+    // Modo grabado sin el archivo, o con uno que no sirve (otra versión, sin el rótulo de la
+    // capa o sin los números pedidos): se graba acá, una vez, antes de repartir en procesos.
+    if (o.modo == "grabado" && !asegurarGrabado(o, err)) {
         std::fprintf(stderr, "hinchada: %s\n", err.c_str());
         return 1;
     }

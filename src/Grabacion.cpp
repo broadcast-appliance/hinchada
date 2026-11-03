@@ -18,7 +18,9 @@ namespace {
 
 using json = nlohmann::json;
 constexpr char kMagia[8] = {'H', 'I', 'N', 'C', 'H', 'G', 'R', 'B'};
-constexpr std::uint32_t kVersion = 2;
+// 3 (2026-11-03): cada capa con su definición rotulada en el centro (RotuloCapa) y
+// «rotulo» en el índice. Un archivo de la 2 se graba de nuevo solo (Reproductor::abrir).
+constexpr std::uint32_t kVersion = 3;
 
 std::string mayusculas(std::string s) {
     for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
@@ -77,7 +79,7 @@ double PistaGrabada::kbpsReales() const {
 }
 
 bool Grabacion::guardar(const std::string& ruta, std::string& error) const {
-    json j = {{"clave_cada_s", claveCadaS}, {"largo_s", largoS}, {"numeros", numeros}};
+    json j = {{"clave_cada_s", claveCadaS}, {"largo_s", largoS}, {"numeros", numeros}, {"rotulo", rotulo}};
     json ps = json::array();
     for (const auto& p : pistas)
         ps.push_back({{"codec", p.codec}, {"sdp", p.sdp}, {"ancho", p.ancho}, {"alto", p.alto}, {"fps", p.fps},
@@ -109,7 +111,7 @@ bool Grabacion::guardar(const std::string& ruta, std::string& error) const {
     return true;
 }
 
-bool Grabacion::cargar(const std::string& ruta, std::string& error) {
+bool Grabacion::cargar(const std::string& ruta, std::string& error, bool soloIndice) {
     std::ifstream f(ruta, std::ios::binary);
     if (!f) {
         error = "no se pudo abrir " + ruta;
@@ -131,7 +133,17 @@ bool Grabacion::cargar(const std::string& ruta, std::string& error) {
         error = ruta + ": índice cortado";
         return false;
     }
-    datos.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    std::size_t largoDatos = 0;
+    if (soloIndice) {
+        // Sin los bytes (cientos de MB): solo cuántos son, para validar las tablas.
+        const auto desde = f.tellg();
+        f.seekg(0, std::ios::end);
+        largoDatos = static_cast<std::size_t>(f.tellg() - desde);
+        datos.clear();
+    } else {
+        datos.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        largoDatos = datos.size();
+    }
     const json j = json::parse(indice, nullptr, false);
     if (!j.is_object()) {
         error = ruta + ": índice ilegible";
@@ -141,6 +153,7 @@ bool Grabacion::cargar(const std::string& ruta, std::string& error) {
         claveCadaS = j.value("clave_cada_s", 2.0);
         largoS = j.value("largo_s", 10.0);
         numeros = j.value("numeros", 0);
+        rotulo = j.value("rotulo", false);
         pistas.clear();
         for (const auto& p : j.at("pistas")) {
             PistaGrabada g;
@@ -151,7 +164,7 @@ bool Grabacion::cargar(const std::string& ruta, std::string& error) {
             g.fps = p.at("fps").get<int>();
             g.kbps = p.at("kbps").get<int>();
             g.numero = p.value("numero", -1);
-            if (!leerTabla(p.at("cuadros"), datos.size(), g.cuadros) || g.cuadros.empty() || !g.cuadros.front().clave) {
+            if (!leerTabla(p.at("cuadros"), largoDatos, g.cuadros) || g.cuadros.empty() || !g.cuadros.front().clave) {
                 error = ruta + ": la pista " + g.codec + " " + std::to_string(g.alto) + "p no empieza en un cuadro clave";
                 return false;
             }
@@ -162,8 +175,8 @@ bool Grabacion::cargar(const std::string& ruta, std::string& error) {
         audioKbps = a.value("kbps", 48);
         audio.clear();
         silencio.clear();
-        if (!leerTabla(a.at("paquetes"), datos.size(), audio) ||
-            (a.contains("silencio") && !leerTabla(a["silencio"], datos.size(), silencio))) {
+        if (!leerTabla(a.at("paquetes"), largoDatos, audio) ||
+            (a.contains("silencio") && !leerTabla(a["silencio"], largoDatos, silencio))) {
             error = ruta + ": tabla de audio rota";
             return false;
         }

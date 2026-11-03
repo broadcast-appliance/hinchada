@@ -142,6 +142,8 @@ bool grabarPista(webrtc::VideoEncoderFactory& fab, const webrtc::SdpVideoFormat&
     GeneradorVideo gen(capa.ancho, capa.alto);
     gen.periodico(n); // sin salto al dar la vuelta
     gen.numero(numero);
+    // Su definición en el centro: se ve en la sala qué capa llega a cada celda.
+    if (g.rotulo) gen.rotulo(RotuloCapa::detalle(capa.ancho, capa.alto, capa.fps, kbps));
     CuadroI420 cuadro;
     for (int i = 0; i < n; ++i) {
         gen.cuadro(i, cuadro);
@@ -261,8 +263,10 @@ bool grabar(const Opciones& o, std::string& error) {
     g.claveCadaS = o.claveCadaS;
     g.largoS = o.largoGrabadoS;
     g.numeros = std::max(0, o.numeros);
-    std::printf("hinchada: grabando %s (un cuadro clave cada %.1f s, %.0f s en loop, %d invitados con su número)\n",
-                ruta.c_str(), g.claveCadaS, g.largoS, g.numeros);
+    g.rotulo = o.rotuloCapa;
+    std::printf("hinchada: grabando %s (un cuadro clave cada %.1f s, %.0f s en loop, %d invitados con su número, %s)\n",
+                ruta.c_str(), g.claveCadaS, g.largoS, g.numeros,
+                g.rotulo ? "cada capa con su definición en el centro" : "sin rótulo de la capa");
     for (const std::string& codec : o.codecsGrabar) {
         const auto f = formatoPara(formatos, codec);
         if (!f) {
@@ -538,41 +542,69 @@ class FabricaGrabada : public webrtc::VideoEncoderFactory {
 
 } // namespace
 
-std::shared_ptr<Reproductor> Reproductor::abrir(const Opciones& o, std::string& error) {
-    const std::string ruta = rutaGrabado(o);
-    std::error_code ec;
-    if (!std::filesystem::exists(ruta, ec)) {
-        std::printf("hinchada: no está %s: lo grabo una vez (hinchada grabar)\n", ruta.c_str());
-        if (!grabar(o, error)) return nullptr;
-    }
-    auto r = std::make_shared<Reproductor>();
-    r->d_ = std::make_shared<Impl>();
-    Impl& d = *r->d_;
-    if (!d.g.cargar(ruta, error)) {
-        // De otra versión (o roto): se graba de nuevo, una vez.
-        std::printf("hinchada: %s: %s; lo grabo de nuevo\n", ruta.c_str(), error.c_str());
-        error.clear();
-        if (!grabar(o, error) || !d.g.cargar(ruta, error)) return nullptr;
-    }
+namespace {
+
+/// Por qué un grabado ya hecho no sirve para estas opciones (vacío: sirve).
+std::string motivoParaRegrabar(const Grabacion& g, const Opciones& o) {
     // Uno grabado antes sin las variantes con número de un codec que se pide con número y
     // que esta máquina sabe grabar (los de antes de 2026-11-02: el número solo en VP8, y
-    // ahora va H.264 por omisión): se graba de nuevo, una vez.
+    // ahora va H.264 por omisión).
     if (o.numeros > 0) {
         const auto formatos = codificadoresDeVideo()->GetSupportedFormats();
         std::string falta;
         for (const std::string& codec : o.codecsNumeros) {
             if (!contiene(o.codecsGrabar, codec) || !formatoPara(formatos, codec)) continue;
             bool hay = false;
-            for (const auto& p : d.g.pistas)
+            for (const auto& p : g.pistas)
                 if (p.numero >= 0 && mayus(p.codec) == mayus(codec)) hay = true;
             if (!hay) falta += (falta.empty() ? "" : ", ") + mayus(codec);
         }
-        if (!falta.empty()) {
-            std::printf("hinchada: %s no tiene el número de cada invitado en %s; lo grabo de nuevo\n", ruta.c_str(),
-                        falta.c_str());
-            d.g = Grabacion();
-            if (!grabar(o, error) || !d.g.cargar(ruta, error)) return nullptr;
-        }
+        if (!falta.empty()) return "no tiene el número de cada invitado en " + falta;
+    }
+    // El rótulo de la capa (--rotulo-capa, prendido por omisión) grabado de la otra forma.
+    // Los de la versión 2 (sin rótulo) ni llegan acá: no cargan por la versión.
+    if (g.rotulo != o.rotuloCapa)
+        return g.rotulo ? "está grabado con el rótulo de la capa (y se pidió --rotulo-capa no)"
+                        : "está grabado sin el rótulo de la capa";
+    return {};
+}
+
+} // namespace
+
+bool asegurarGrabado(const Opciones& o, std::string& error) {
+    const std::string ruta = rutaGrabado(o);
+    std::error_code ec;
+    if (!std::filesystem::exists(ruta, ec)) {
+        std::printf("hinchada: no está %s: lo grabo una vez (hinchada grabar)\n", ruta.c_str());
+        return grabar(o, error);
+    }
+    Grabacion g;
+    std::string motivo;
+    if (!g.cargar(ruta, motivo, /*soloIndice=*/true)) {
+        // De otra versión (las de antes de la 3 no tienen el rótulo) o roto.
+    } else {
+        motivo = motivoParaRegrabar(g, o);
+        if (motivo.empty()) return true;
+        motivo = ruta + " " + motivo;
+    }
+    std::printf("hinchada: %s; lo grabo de nuevo\n", motivo.c_str());
+    return grabar(o, error);
+}
+
+std::shared_ptr<Reproductor> Reproductor::abrir(const Opciones& o, std::string& error) {
+    const std::string ruta = rutaGrabado(o);
+    // Que esté y sirva para estas opciones (versión, números, rótulo); si no, se graba.
+    // main() ya lo hizo antes de repartir en procesos: acá solo se lee el índice.
+    if (!asegurarGrabado(o, error)) return nullptr;
+    auto r = std::make_shared<Reproductor>();
+    r->d_ = std::make_shared<Impl>();
+    Impl& d = *r->d_;
+    if (!d.g.cargar(ruta, error)) {
+        // Roto en los bytes: se graba de nuevo, una vez.
+        std::printf("hinchada: %s: %s; lo grabo de nuevo\n", ruta.c_str(), error.c_str());
+        error.clear();
+        d.g = Grabacion();
+        if (!grabar(o, error) || !d.g.cargar(ruta, error)) return nullptr;
     }
     for (const auto& p : d.g.pistas) {
         std::vector<rtc::scoped_refptr<webrtc::EncodedImageBuffer>> bs;

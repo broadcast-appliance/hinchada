@@ -40,6 +40,11 @@ bool grabar(const Opciones& o, std::string& error);
 /// La ruta del archivo: --grabado o «grabado.hgr» al lado del programa.
 std::string rutaGrabado(const Opciones& o);
 
+/// Que el archivo esté y sirva para estas opciones: de esta versión (la 3 trae el rótulo
+/// de la capa), con los números pedidos y con el rótulo como pide --rotulo-capa. Si no,
+/// lo graba (una vez). Lee solo el índice. false con `error`.
+bool asegurarGrabado(const Opciones& o, std::string& error);
+
 class Reproductor {
    public:
     /// Carga el archivo; si no está, lo graba antes (una sola vez).

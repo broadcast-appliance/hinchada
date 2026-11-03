@@ -83,6 +83,9 @@ struct Opciones {
     int hablan = 0;                ///< audio: −1 todos siempre; 0 cada uno a su ritmo; K de a K por vez
     bool voz = true;               ///< audio sintético: una voz con frases (si no, un tono continuo)
     bool decodificarAudio = true;
+    /// Cada capa de video con su definición en números grandes en el centro («720p») y abajo
+    /// «1280x720 30fps» (RotuloCapa): en los tres modos (en el grabado, adentro del .hgr).
+    bool rotuloCapa = true;
     std::string videoArchivo;      ///< .y4m
     std::string audioArchivo;      ///< .wav
     std::vector<Grupo> grupos;

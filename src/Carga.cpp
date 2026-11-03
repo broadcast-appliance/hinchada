@@ -38,12 +38,13 @@ bool Carga::preparar(const Opciones& o, std::string& error) {
         reproductor_ = Reproductor::abrir(o, error);
         if (!reproductor_) return false;
     }
-    if (ctx_.compartido) central_ = std::make_unique<Central>(*emisora_);
+    if (ctx_.compartido) central_ = std::make_unique<Central>(*emisora_, o.rotuloCapa);
     AjustesRtc a;
     a.compartido = ctx_.compartido;
     a.grabado = reproductor_;
     a.decodificarPct = o.decodificar;
     a.decodificarAudio = o.decodificarAudio;
+    a.rotuloCapa = o.rotuloCapa;
     const int n = o.fabricas > 0 ? o.fabricas : fabricasPara(10);
     for (int i = 0; i < n; ++i) {
         fabricas_.push_back(std::make_unique<Fabrica>(i, a, central_.get()));

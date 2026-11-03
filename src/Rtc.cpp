@@ -178,16 +178,90 @@ class MezcladorMuestreo : public webrtc::AudioMixer {
 
 /// Modo real: los del sistema dentro del adaptador de simulcast (como Chrome: si
 /// el codificador sabe hacer simulcast solo, lo usa; si no, uno por capa).
-class FabricaReal : public webrtc::VideoEncoderFactory {
+/// Modo real con --rotulo-capa: envuelve el codificador de CADA capa (el adaptador de
+/// simulcast arma uno por capa y le pasa el cuadro ya achicado a su tamaño) y le estampa en
+/// el centro la definición de lo que de verdad codifica (RotuloCapa: «360p» y abajo
+/// «640x360 20fps»). El cuadro de la Emisora es el mismo para todos los invitados y todas
+/// las capas: se estampa sobre una copia (un memcpy del cuadro de la capa, chico al lado de
+/// codificarlo). Para que haya un codificador por capa no deja que uno solo haga todas
+/// (libvpx VP8 sabe): no declara simulcast y rechaza la configuración de varias capas;
+/// el adaptador cae a uno por capa (como con H.264 por VideoToolbox, que ya era así).
+class CodificadorRotulado : public webrtc::VideoEncoder {
    public:
-    FabricaReal() : interna_(codificadoresDelSistema()) {}
+    explicit CodificadorRotulado(std::unique_ptr<webrtc::VideoEncoder> e) : e_(std::move(e)) {}
+    void SetFecControllerOverride(webrtc::FecControllerOverride* f) override { e_->SetFecControllerOverride(f); }
+    int InitEncode(const webrtc::VideoCodec* c, const Settings& s) override {
+        if (c->numberOfSimulcastStreams > 1) return WEBRTC_VIDEO_CODEC_ERR_SIMULCAST_PARAMETERS_NOT_SUPPORTED;
+        fps_ = std::max(1, static_cast<int>(c->maxFramerate));
+        return e_->InitEncode(c, s);
+    }
+    int32_t RegisterEncodeCompleteCallback(webrtc::EncodedImageCallback* cb) override { return e_->RegisterEncodeCompleteCallback(cb); }
+    int32_t Release() override { return e_->Release(); }
+    int32_t Encode(const webrtc::VideoFrame& f, const std::vector<webrtc::VideoFrameType>* tipos) override {
+        const auto& buf = f.video_frame_buffer();
+        if (!buf || buf->type() == webrtc::VideoFrameBuffer::Type::kNative) return e_->Encode(f, tipos);
+        const auto i420 = buf->ToI420();
+        if (!i420) return e_->Encode(f, tipos);
+        const int w = i420->width(), h = i420->height();
+        if (w != rAncho_ || h != rAlto_ || fps_ != rFps_) { // una vez por tamaño: no por cuadro
+            rotulo_ = RotuloCapa(w, h, RotuloCapa::detalle(w, h, fps_));
+            rAncho_ = w;
+            rAlto_ = h;
+            rFps_ = fps_;
+        }
+        if (rotulo_.vacio()) return e_->Encode(f, tipos);
+        rtc::scoped_refptr<webrtc::I420Buffer> copia = webrtc::I420Buffer::Copy(*i420);
+        rotulo_.estampar(copia->MutableDataY(), copia->StrideY(), copia->MutableDataU(), copia->StrideU(), copia->MutableDataV(),
+                         copia->StrideV());
+        webrtc::VideoFrame g = f;
+        g.set_video_frame_buffer(copia);
+        return e_->Encode(g, tipos);
+    }
+    void SetRates(const RateControlParameters& p) override { e_->SetRates(p); }
+    void OnPacketLossRateUpdate(float p) override { e_->OnPacketLossRateUpdate(p); }
+    void OnRttUpdate(int64_t rtt) override { e_->OnRttUpdate(rtt); }
+    void OnLossNotification(const LossNotification& l) override { e_->OnLossNotification(l); }
+    EncoderInfo GetEncoderInfo() const override {
+        EncoderInfo i = e_->GetEncoderInfo();
+        i.supports_simulcast = false; // uno por capa (ver arriba)
+        return i;
+    }
+
+   private:
+    std::unique_ptr<webrtc::VideoEncoder> e_;
+    int fps_ = 30;
+    RotuloCapa rotulo_;
+    int rAncho_ = 0, rAlto_ = 0, rFps_ = 0;
+};
+
+/// Los codificadores del sistema, cada uno envuelto en CodificadorRotulado.
+class FabricaRotulada : public webrtc::VideoEncoderFactory {
+   public:
+    explicit FabricaRotulada(webrtc::VideoEncoderFactory* interna) : interna_(interna) {}
     std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override { return interna_->GetSupportedFormats(); }
     std::unique_ptr<webrtc::VideoEncoder> CreateVideoEncoder(const webrtc::SdpVideoFormat& f) override {
-        return std::make_unique<webrtc::SimulcastEncoderAdapter>(interna_.get(), f);
+        auto e = interna_->CreateVideoEncoder(f);
+        if (!e) return nullptr;
+        return std::make_unique<CodificadorRotulado>(std::move(e));
+    }
+
+   private:
+    webrtc::VideoEncoderFactory* interna_;
+};
+
+class FabricaReal : public webrtc::VideoEncoderFactory {
+   public:
+    explicit FabricaReal(bool rotular) : interna_(codificadoresDelSistema()), rotulada_(interna_.get()), rotular_(rotular) {}
+    std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override { return interna_->GetSupportedFormats(); }
+    std::unique_ptr<webrtc::VideoEncoder> CreateVideoEncoder(const webrtc::SdpVideoFormat& f) override {
+        webrtc::VideoEncoderFactory* capas = rotular_ ? static_cast<webrtc::VideoEncoderFactory*>(&rotulada_) : interna_.get();
+        return std::make_unique<webrtc::SimulcastEncoderAdapter>(capas, f);
     }
 
    private:
     std::unique_ptr<webrtc::VideoEncoderFactory> interna_;
+    FabricaRotulada rotulada_;
+    bool rotular_;
 };
 
 std::atomic<std::uint64_t> g_descartados{0};
@@ -443,7 +517,8 @@ struct Salida {
 
 struct Central::Impl : std::enable_shared_from_this<Central::Impl> {
     Emisora& emisora;
-    explicit Impl(Emisora& e) : emisora(e) {}
+    bool rotular = true; ///< --rotulo-capa
+    Impl(Emisora& e, bool r) : emisora(e), rotular(r) {}
 
     // Repartidores: hilos con una cola de entregas.
     struct Repartidor {
@@ -492,6 +567,8 @@ struct Central::Impl : std::enable_shared_from_this<Central::Impl> {
         std::int64_t entrados = 0, codificados = 0;
         std::atomic<bool> pideClave{true};
         std::int64_t ultimaClaveMs = 0;
+        RotuloCapa rotulo; ///< --rotulo-capa: la definición de esta capa en el centro (se arma una vez)
+        bool rotuloListo = false;
         std::vector<std::weak_ptr<Salida>> salidas;
         std::thread hilo;
         Impl* central = nullptr;
@@ -605,7 +682,28 @@ struct Central::Impl : std::enable_shared_from_this<Central::Impl> {
                     hayPendiente = false;
                 }
                 auto buf = f.video_frame_buffer();
-                if (buf->width() != ancho || buf->height() != alto) buf = buf->Scale(ancho, alto);
+                if (central->rotular && buf->type() != webrtc::VideoFrameBuffer::Type::kNative) {
+                    // El cuadro de la Emisora lo comparten todas las capas: se achica (o se
+                    // copia, si es del mismo tamaño) a uno propio y se le estampa su definición.
+                    // Una vez por capa distinta y por cuadro, no por invitado.
+                    if (!rotuloListo) {
+                        rotulo = RotuloCapa(ancho, alto, RotuloCapa::detalle(ancho, alto, fps));
+                        rotuloListo = true;
+                    }
+                    const auto src = buf->ToI420();
+                    rtc::scoped_refptr<webrtc::I420Buffer> propio;
+                    if (src->width() != ancho || src->height() != alto) {
+                        propio = webrtc::I420Buffer::Create(ancho, alto);
+                        propio->ScaleFrom(*src);
+                    } else {
+                        propio = webrtc::I420Buffer::Copy(*src);
+                    }
+                    rotulo.estampar(propio->MutableDataY(), propio->StrideY(), propio->MutableDataU(), propio->StrideU(),
+                                    propio->MutableDataV(), propio->StrideV());
+                    buf = propio;
+                } else if (buf->width() != ancho || buf->height() != alto) {
+                    buf = buf->Scale(ancho, alto);
+                }
                 const webrtc::VideoFrame escalado = webrtc::VideoFrame::Builder()
                                                         .set_video_frame_buffer(buf)
                                                         .set_timestamp_us(f.timestamp_us())
@@ -961,7 +1059,7 @@ class FabricaProxyAudio : public webrtc::AudioEncoderFactory {
 
 } // namespace
 
-Central::Central(Emisora& e) : d_(std::make_shared<Impl>(e)) {
+Central::Central(Emisora& e, bool rotular) : d_(std::make_shared<Impl>(e, rotular)) {
     d_->arrancarRepartidores();
     std::weak_ptr<Impl> w = d_;
     e.escuchar([w](int ancho, int alto, int fps, const webrtc::VideoFrame& f) {
@@ -1038,7 +1136,7 @@ Fabrica::Fabrica(int indice, const AjustesRtc& a, Central* central) : indice_(in
         codif = central->fabricaVideo();
         codifAudio = central->fabricaAudio();
     } else {
-        codif = std::make_unique<FabricaReal>();
+        codif = std::make_unique<FabricaReal>(a.rotuloCapa);
         codifAudio = webrtc::CreateBuiltinAudioEncoderFactory();
     }
     pcf_ = webrtc::CreatePeerConnectionFactory(red_.get(), trabajo_.get(), senal_.get(), adm, codifAudio,

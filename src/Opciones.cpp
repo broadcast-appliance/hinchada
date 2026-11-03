@@ -200,6 +200,7 @@ bool aplicarPerfil(const json& j, Opciones& o, std::string& error) {
             else if (s == "ritmo" || s == "auto") o.hablan = 0;
             else o.hablan = std::max(0, std::atoi(s.c_str()));
         } else if (k == "voz") o.voz = siNo(s, true);
+        else if (k == "rotulo-capa") o.rotuloCapa = siNo(s, true);
         else if (k == "video-archivo") o.videoArchivo = s;
         else if (k == "audio-archivo") o.audioArchivo = s;
         else if (k == "prefijo") o.prefijo = s;
@@ -452,6 +453,7 @@ json aJson(const Opciones& o) {
             {"grabado", o.grabadoArchivo},
             {"hablan", o.hablan < 0 ? std::string("todos") : std::to_string(o.hablan)},
             {"voz", o.voz},
+            {"rotulo-capa", o.rotuloCapa},
             {"video-archivo", o.videoArchivo},
             {"audio-archivo", o.audioArchivo},
             {"prefijo", o.prefijo},
@@ -516,9 +518,10 @@ USO
   hinchada clave borrar --credencial NOMBRE
   hinchada token --api-key K --sala S --nombre ID   imprime un token (para probar a mano)
   hinchada grabar [--grabado ARCHIVO] [--clave-cada 4s] [--largo-grabado 4s] [--codecs-grabar vp8,h264]
-                  [--numeros 40] [--codecs-numeros vp8,h264]
+                  [--numeros 40] [--codecs-numeros vp8,h264] [--rotulo-capa si|no]
                                         codifica UNA VEZ las capas para --modo grabado (con el número
-                                        de cada invitado sobreimpreso en la tasa principal de cada capa)
+                                        de cada invitado sobreimpreso en la tasa principal de cada capa
+                                        y la definición de cada capa en el centro)
 
 SERVIDOR
   --servidor livekit|gateway   (livekit)
@@ -545,6 +548,10 @@ PARTICIPANTES
   --hablan ritmo|todos|K       audio: cada uno habla a su ritmo (unos segundos sí, otros no),
                                todos siempre, o de a K por vez en turnos de 6 s (ritmo)
   --voz si|no                  el audio sintético es una voz con frases (si) o un tono continuo
+  --rotulo-capa si|no          cada capa del video con su definición en números grandes en el centro
+                               («720p», «360p», «180p») y abajo «1280x720 30fps»: en la grilla se ve qué
+                               capa llega a cada celda (si). En --modo grabado va adentro del .hgr: si el
+                               archivo se grabó de la otra forma, se graba de nuevo solo
   --perfil archivo.json        todo lo anterior y grupos con proporciones (ver la documentación)
 
 ESCALA

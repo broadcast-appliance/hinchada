@@ -150,6 +150,32 @@ El video sale de un patrón en movimiento que cuesta codificar como una cámara 
 `.y4m` propio: `ffmpeg -i video.mp4 -pix_fmt yuv420p video.y4m`); el audio, de un tono con
 ruido o de un `.wav`. Nada suena por los parlantes: el audio recibido se decodifica y se mide.
 
+### La definición de cada capa, en el centro de la imagen
+
+Cada capa del simulcast lleva dibujada **en el centro su definición en números grandes**
+(«720p», «360p», «180p») y abajo, más chico, el tamaño y los fps de esa capa
+(«1280x720 30fps»; en el modo grabado también la tasa grabada: «1280x720 30fps 1700k»). Así,
+mirando la grilla de la sala, se ve a simple vista qué capa llega a cada celda y si al
+agrandar al que habla sube a la alta. El número del invitado (modo grabado) sigue arriba a la
+izquierda; la caja del rótulo (del 28 al 72 % del ancho y del 30 al 70 % del alto, negra,
+sin color) no lo pisa. Prendido por omisión en los tres modos; `--rotulo-capa no` lo apaga
+(también en un perfil: `"rotulo-capa": false`).
+
+- **Real**: cada codificador de capa recibe el cuadro ya achicado a su tamaño y se le estampa
+  su rótulo (sobre una copia: el cuadro de la Emisora es el mismo para todos). Para que haya
+  un codificador por capa, con el rótulo hinchada no deja que libvpx haga las tres capas de
+  VP8 en uno solo (con H.264 por VideoToolbox ya era uno por capa).
+- **Compartido**: lo estampa cada codificación de la Central (una por capa distinta, no por
+  invitado).
+- **Grabado**: va adentro del `.hgr` (versión 3 del archivo): cada pista se graba con su
+  rótulo. Un `grabado.hgr` de antes (versión 2, sin rótulo) se graba de nuevo solo, una vez,
+  al arrancar (antes de repartir en procesos); también si se pide `--rotulo-capa no` y el
+  archivo tiene el rótulo (o al revés). La ruta y el nombre del archivo no cambian.
+
+El rótulo se dibuja una sola vez por tamaño de capa (letras de 5×7 agrandadas, en una caja
+ya armada) y por cuadro solo se copia esa caja: unas filas de memcpy (en 720p, ~160 KB), nada
+al lado de codificar.
+
 ## Escala
 
 - **Modo real** (`--modo real`, el defecto): cada participante codifica su video y su audio.
@@ -180,7 +206,8 @@ ruido o de un `.wav`. Nada suena por los parlantes: el audio recibido se decodif
   El grabado no va en el paquete (pesa ~200 MB con los números en los dos codecs): se graba
   en la primera corrida en modo grabado (o con `hinchada grabar`), unos minutos. Uno grabado
   antes de 2026-11-02 (el número solo en VP8) se graba de nuevo solo, una vez, al ver que le
-  falta el número en H.264.
+  falta el número en H.264; uno de antes de 2026-11-03 (versión 2, sin la definición de cada
+  capa en el centro), también.
 
   Al publicar, el «codificador» de cada participante es de paso: libwebrtc le sigue pasando
   cuadros a su hora (cuadros vacíos, sin píxeles: nada se genera ni se escala) y por cada

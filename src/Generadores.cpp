@@ -70,9 +70,10 @@ void GeneradorVideo::cuadro(std::int64_t n, CuadroI420& c) {
     c.v.resize(c.u.size());
     if (y4m_) {
         if (!leerY4m(c)) patron(n, c);
-        return;
+    } else {
+        patron(n, c);
     }
-    patron(n, c);
+    if (!rotulo_.vacio()) rotulo_.estampar(c);
 }
 
 bool GeneradorVideo::leerY4m(CuadroI420& c) {
@@ -187,6 +188,101 @@ void GeneradorVideo::dibujarNumero(CuadroI420& c) const {
         if (s & 0x40) rect(x, y + medio - g / 2, w, g, 235);          // g
         x += w + sep;
     }
+}
+
+// --- Rótulo de la capa -----------------------------------------------------------
+
+namespace {
+
+/// Letras de 5×7 (una fila por byte, el bit 4 a la izquierda): lo justo para «720p»,
+/// «1280x720 30fps» y «1700k».
+const std::uint8_t* letra(char ch) {
+    static const std::uint8_t kDigitos[10][7] = {
+        {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}, {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E},
+        {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F}, {0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E},
+        {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02}, {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E},
+        {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E}, {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08},
+        {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E}, {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C}};
+    static const std::uint8_t kP[7] = {0x00, 0x00, 0x1E, 0x11, 0x1E, 0x10, 0x10};
+    static const std::uint8_t kX[7] = {0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11};
+    static const std::uint8_t kF[7] = {0x06, 0x09, 0x08, 0x1C, 0x08, 0x08, 0x08};
+    static const std::uint8_t kS[7] = {0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E};
+    static const std::uint8_t kK[7] = {0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12};
+    static const std::uint8_t kNada[7] = {};
+    if (ch >= '0' && ch <= '9') return kDigitos[ch - '0'];
+    switch (ch) {
+    case 'p': return kP;
+    case 'x': return kX;
+    case 'f': return kF;
+    case 's': return kS;
+    case 'k': return kK;
+    default: return kNada;
+    }
+}
+
+/// El ancho de `texto` en celdas de letra (5 + 1 de separación, sin la última).
+int celdas(const std::string& texto) { return texto.empty() ? 0 : static_cast<int>(texto.size()) * 6 - 1; }
+
+/// Escribe `texto` en `caja` (w × h) con letras de `escala` px por punto, desde (x, y).
+void escribir(std::vector<std::uint8_t>& caja, int w, int h, const std::string& texto, int x, int y, int escala) {
+    for (char ch : texto) {
+        const std::uint8_t* f = letra(ch);
+        for (int fila = 0; fila < 7; ++fila)
+            for (int col = 0; col < 5; ++col) {
+                if (!(f[fila] & (0x10 >> col))) continue;
+                for (int yy = y + fila * escala; yy < std::min(h, y + (fila + 1) * escala); ++yy)
+                    for (int xx = std::max(0, x + col * escala); xx < std::min(w, x + (col + 1) * escala); ++xx)
+                        if (yy >= 0) caja[static_cast<std::size_t>(yy) * w + xx] = 235;
+            }
+        x += 6 * escala;
+    }
+}
+
+} // namespace
+
+std::string RotuloCapa::detalle(int ancho, int alto, int fps, int kbps) {
+    std::string d = std::to_string(ancho) + "x" + std::to_string(alto) + " " + std::to_string(fps) + "fps";
+    if (kbps > 0) d += " " + std::to_string(kbps) + "k";
+    return d;
+}
+
+RotuloCapa::RotuloCapa(int ancho, int alto, const std::string& detalle) : ancho_(ancho), alto_(alto), detalle_(detalle) {
+    if (ancho < 32 || alto < 18) return; // demasiado chico para leer nada
+    // La caja: siempre la misma fracción del cuadro (ver el .hpp), en coordenadas pares.
+    x0_ = (ancho * 28 / 100) & ~1;
+    y0_ = (alto * 30 / 100) & ~1;
+    w_ = std::min(ancho - x0_, ((ancho * 72 / 100 + 1) & ~1) - x0_);
+    h_ = std::min(alto - y0_, ((alto * 70 / 100 + 1) & ~1) - y0_);
+    if (w_ <= 0 || h_ <= 0) return;
+    caja_.assign(static_cast<std::size_t>(w_) * h_, 16); // negro
+    const std::string grande = std::to_string(alto) + "p";
+    // La definición: hasta ~55 % del alto de la caja y ~92 % de su ancho.
+    const int e1 = std::max(1, std::min(h_ * 55 / 100 / 7, w_ * 92 / 100 / celdas(grande)));
+    // El detalle, más chico: ~1/3 de la definición, sin pasarse del ancho.
+    int e2 = detalle.empty() ? 0 : std::min(std::max(1, e1 / 3), w_ * 92 / 100 / std::max(1, celdas(detalle)));
+    if (e2 > 0 && 7 * e1 + 9 * e2 > h_) e2 = 0; // no entra: solo la definición
+    const int altoTexto = 7 * e1 + (e2 > 0 ? 9 * e2 : 0);
+    const int y1 = (h_ - altoTexto) / 2;
+    escribir(caja_, w_, h_, grande, (w_ - celdas(grande) * e1) / 2, y1, e1);
+    if (e2 > 0) escribir(caja_, w_, h_, detalle, (w_ - celdas(detalle) * e2) / 2, y1 + 7 * e1 + 2 * e2, e2);
+}
+
+void RotuloCapa::estampar(std::uint8_t* y, int strideY, std::uint8_t* u, int strideU, std::uint8_t* v, int strideV) const {
+    if (caja_.empty()) return;
+    for (int f = 0; f < h_; ++f)
+        std::memcpy(y + static_cast<std::size_t>(y0_ + f) * strideY + x0_, &caja_[static_cast<std::size_t>(f) * w_],
+                    static_cast<std::size_t>(w_));
+    // Sin color en la caja (gris): blanco y negro de verdad.
+    const int cw = w_ / 2, ch = h_ / 2, cx = x0_ / 2, cy = y0_ / 2;
+    for (int f = 0; f < ch; ++f) {
+        std::memset(u + static_cast<std::size_t>(cy + f) * strideU + cx, 128, static_cast<std::size_t>(cw));
+        std::memset(v + static_cast<std::size_t>(cy + f) * strideV + cx, 128, static_cast<std::size_t>(cw));
+    }
+}
+
+void RotuloCapa::estampar(CuadroI420& c) const {
+    if (c.ancho != ancho_ || c.alto != alto_) return;
+    estampar(c.y.data(), c.ancho, c.u.data(), c.ancho / 2, c.v.data(), c.ancho / 2);
 }
 
 // --- Audio ------------------------------------------------------------------------

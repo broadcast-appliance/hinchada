@@ -58,6 +58,7 @@ struct AjustesRtc {
     std::shared_ptr<Reproductor> grabado; ///< modo grabado
     double decodificarPct = 100;
     bool decodificarAudio = true;
+    bool rotuloCapa = true; ///< modo real: cada capa con su definición en el centro (RotuloCapa)
 };
 
 class Central;
@@ -177,7 +178,8 @@ class Fabrica {
 /// Modo compartido. Ver Rtc.cpp.
 class Central {
    public:
-    explicit Central(Emisora& e);
+    /// `rotular`: cada capa con su definición en el centro (--rotulo-capa).
+    explicit Central(Emisora& e, bool rotular = true);
     ~Central();
     std::unique_ptr<webrtc::VideoEncoderFactory> fabricaVideo();
     rtc::scoped_refptr<webrtc::AudioEncoderFactory> fabricaAudio();

@@ -14,6 +14,9 @@
 //   silencio) y después los bytes. Cada pista empieza en un cuadro clave (el loop arranca
 //   ahí) y tiene uno cada `claveCadaS` segundos, en los mismos lugares en todas las pistas
 //   del mismo fps; el patrón es periódico: el loop no tiene salto.
+//   Rótulo (versión 3): cada pista lleva en el centro su definición en grande («720p») y
+//   abajo «1280x720 30fps 1700k» (RotuloCapa, Generadores.hpp); «rotulo» en el índice
+//   dice si se grabó así (--rotulo-capa no: sin rótulo).
 //   Número: la tasa más alta de cada capa se graba además con el número de cada invitado
 //   sobreimpreso (1..numeros); las demás tasas (cuando la red no da) son comunes.
 //
@@ -52,10 +55,12 @@ struct Grabacion {
     std::vector<CuadroGrabado> audio;              ///< un paquete Opus cada `audioMs` (la voz)
     std::vector<CuadroGrabado> silencio;           ///< paquetes Opus de silencio (cuando el invitado calla)
     int numeros = 0;                               ///< invitados con su número (variantes 1..numeros)
+    bool rotulo = false;                           ///< cada pista con su definición rotulada en el centro
     std::vector<std::uint8_t> datos;               ///< los bytes de todo
 
     bool guardar(const std::string& ruta, std::string& error) const;
-    bool cargar(const std::string& ruta, std::string& error);
+    /// `soloIndice`: sin leer los bytes (`datos` queda vacío): para ver qué tiene.
+    bool cargar(const std::string& ruta, std::string& error, bool soloIndice = false);
     /// La pista que más se parece a lo que pide el codificador: el mismo codec, el alto
     /// más cercano, el fps más cercano y, de esas, la de más kbps que no pase `topeKbps`
     /// (si todas pasan, la de menos). nullptr si no hay del codec.
