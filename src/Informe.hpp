@@ -76,6 +76,8 @@ class Informe {
     std::vector<std::pair<double, std::string>> notas_;
     /// El último códec de video visto de cada participante: identidad -> (subida, bajada).
     std::map<std::string, std::pair<std::string, std::string>> codecs_;
+    /// --servidor integrantes: la última ficha de cada uno (identidad -> ficha).
+    std::map<std::string, nlohmann::json> integrantes_;
     std::int64_t inicio_ = 0;
 };
 

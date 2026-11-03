@@ -76,6 +76,8 @@ class Director {
    public:
     Director(const Opciones& o, const std::string& secreto, Informe& informe);
     ~Director();
+    /// --servidor integrantes: la credencial de cada uno, en orden (el i-ésimo la recibe en su token).
+    void ponerIntegrantes(std::vector<nlohmann::json> lista);
     /// Un motor en este mismo proceso (con su capacidad).
     void agregarLocal(Motor* m, int capacidad);
     /// Escucha trabajadores y sondas en `puerto` (0 = uno libre). Devuelve el puerto o -1.

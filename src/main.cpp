@@ -8,6 +8,7 @@
 #include "Credenciales.hpp"
 #include "Grabado.hpp"
 #include "Informe.hpp"
+#include "Integrantes.hpp"
 #include "Opciones.hpp"
 #include "Plataforma.hpp"
 #include "Token.hpp"
@@ -17,6 +18,7 @@
 #include <csignal>
 #include <cstdio>
 #include <ctime>
+#include <fstream>
 #include <iostream>
 #include <random>
 
@@ -166,7 +168,34 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "hinchada: falta --api-key\n");
         return 2;
     }
-    if (!secreto.cargar(o, err)) {
+    // Los integrantes no usan un secreto común: cada uno trae su credencial en el archivo.
+    std::vector<nlohmann::json> integrantes;
+    if (o.servidor == "integrantes") {
+        std::ifstream f(o.integrantesArchivo);
+        const nlohmann::json j = f ? nlohmann::json::parse(f, nullptr, false) : nlohmann::json();
+        if (!f || j.is_discarded()) {
+            std::fprintf(stderr, "hinchada: no se pudo leer %s (JSON)\n", o.integrantesArchivo.c_str());
+            return 2;
+        }
+        if (!leerIntegrantes(j, integrantes, err)) {
+            std::fprintf(stderr, "hinchada: %s\n", err.c_str());
+            return 2;
+        }
+        if (!err.empty()) std::fprintf(stderr, "hinchada: %s\n", err.c_str());
+        // Entran todos los del archivo, o los primeros --participantes.
+        int n = static_cast<int>(integrantes.size());
+        if (o.pedidos > 0) n = std::min(n, o.pedidos);
+        integrantes.resize(static_cast<std::size_t>(n));
+        Grupo g = o.grupos.empty() ? Grupo{} : o.grupos.front();
+        g.nombre = "integrantes";
+        g.cantidad = n;
+        g.video = true;
+        g.audio = true;
+        o.grupos = {g};
+        if (o.prefijo == "carga") o.prefijo = "integrante";
+        // Con la palabra, el micrófono habla todo el tiempo (la sala abre y cierra el audio).
+        if (o.hablan == 0) o.hablan = -1;
+    } else if (!secreto.cargar(o, err)) {
         std::fprintf(stderr, "hinchada: %s\n", err.c_str());
         return 2;
     }
@@ -185,6 +214,7 @@ int main(int argc, char** argv) {
     Informe informe(o, o.salida);
     Director d(o, secreto.valor(), informe);
     g_director = &d;
+    if (!integrantes.empty()) d.ponerIntegrantes(std::move(integrantes));
     std::unique_ptr<Carga> local;
     std::vector<std::uint32_t> hijos;
     std::printf("hinchada: %d participantes contra %s (%s, modo %s) → %s\n", total, o.url.c_str(), o.servidor.c_str(),

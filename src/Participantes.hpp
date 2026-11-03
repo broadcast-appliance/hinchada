@@ -88,6 +88,8 @@ class Participante : public std::enable_shared_from_this<Participante> {
                                                                   const webrtc::RtpEncodingParameters& e, int fps);
     /// El rid con que se cuenta una salida que no tiene (las capas del gateway van por mid).
     virtual std::string ridDeMid(const std::string&) { return {}; }
+    /// Lo propio de cada tipo para la muestra (los integrantes: su ficha). null = nada.
+    virtual nlohmann::json ficha() const { return nullptr; }
     void soltarPistas();
     /// Engancha un sumidero (cuenta lo decodificado) a un video recibido.
     void engancharVideo(rtc::scoped_refptr<webrtc::RtpTransceiverInterface> t);
@@ -140,5 +142,7 @@ class Participante : public std::enable_shared_from_this<Participante> {
 
 std::shared_ptr<Participante> crearLiveKit(Contexto& c, Asignado a, Grupo g, Fabrica& f);
 std::shared_ptr<Participante> crearGateway(Contexto& c, Asignado a, Grupo g, Fabrica& f);
+/// Un integrante de la asamblea por la sesión remota del gateway (ParticipanteIntegrante.cpp).
+std::shared_ptr<Participante> crearIntegrante(Contexto& c, Asignado a, Grupo g, Fabrica& f);
 
 } // namespace hinchada

@@ -121,6 +121,62 @@ congelamientos, jitter, pérdida, NACK y PLI que pidió, el jitter buffer, el pr
 edad de lo que se reproduce (estimatedPlayoutTimestamp: vale con la caja en la misma máquina o
 con los relojes sincronizados). `--entrada-cada 0` los hace entrar a todos a la vez.
 
+## Integrantes de la asamblea (la sesión remota del gateway)
+
+`--servidor integrantes` hace entrar a los **integrantes de una asamblea** por la sesión
+remota de BroadcastAppliance (docs/funciones/SESION-REMOTA.md y PRUEBA-ASAMBLEA.md de
+broadcast-appliance) como desde su celular, por el mismo camino que la página `/sesion/`:
+
+1. WebSocket a `/ws?sesion`; el primer mensaje con el link personal y el PIN
+   (`{type:"auth", i, t, pin, registrar:true}`) o con usuario y contraseña (`{u, clave}`).
+   La sala le da un **token de aparato** y las veces siguientes entra con él (como el celular
+   que ya dijo el PIN una vez).
+2. `hola`, ping cada 15 s y la **foto de su cámara** (un JPEG con su número grande: una por
+   segundo mientras espera, cada 3 s habilitado), para que el operador lo vea en el Recinto.
+3. Espera que lo **habiliten**. Habilitado, recibe el programa (la «vista», un WebRTC que solo
+   recibe) y, si le toca, **pide la palabra**.
+4. Con la palabra (`{type:"medios", activo:true}`) abre el WebRTC hacia la sala con el
+   micrófono y la cámara en **dos capas** (alta 720p y baja 180p a 15 cps, con su número en el
+   video) y obedece `{type:"capas"}`. Al siguiente de la fila la sala se lo abre antes
+   (`previo`).
+5. Con una **votación abierta**, si le toca, vota a los pocos segundos y espera la confirmación.
+6. Si la sala lo saca (`cortado`), no vuelve; si se le cae la red, vuelve solo.
+
+Las credenciales salen de un archivo que arma la app (Asamblea → Conexiones remotas →
+Prueba de asamblea: integrantes de PRUEBA que la app borra al terminar):
+
+```json
+{"version": 1, "integrantes": [
+  {"id": "prueba-01", "nombre": "Prueba 01", "banca": "P01",
+   "link": "https://10.0.0.2:8789/sesion/#i=prueba-01&t=…", "pin": "123456",
+   "usuario": "prueba01", "clave": "…"}]}
+```
+
+```sh
+./hinchada --servidor integrantes --url https://IP_DE_LA_CAJA:8789 --inseguro \
+           --integrantes integrantes.json --modo grabado --durante 5m \
+           --piden-palabra 30% --votan 90% --voto afirmativo:60,negativo:30,abstencion:10 \
+           --reconectan 10% --pin-errado 10% --afuera 20% --con-usuario 20%
+```
+
+El **guion** (cuántos de cada cosa, en %): `--afuera` (dicen estar afuera; el gateway solo se
+lo cree a un integrante de prueba), `--piden-palabra`, `--votan` y `--voto` (`azar` o las
+proporciones por opción: `afirmativo`, `negativo`, `abstencion`, `no_participa`; también
+`si`, `no`, `abs`), `--reconectan` (se les corta la red una vez y vuelven con su aparato:
+¿la sala los devuelve habilitados?), `--pin-errado` y `--pin-errado-intentos` (con 5, el tope
+del gateway, quedan **bloqueados**), `--con-usuario`, `--programa si|no`, `--fotos si|no`. A
+quién le toca cada cosa sale del número de cada uno: el % es exacto (30 % de 10 son 3) y es
+igual en todas las corridas. Entran todos los del archivo (o los primeros `--participantes`),
+de a uno cada `--entrada-cada`. Con la palabra, el micrófono habla todo el tiempo.
+
+Lo que le pasó a cada uno va en cada muestra (`integrante` en `muestras.jsonl`), en la
+consola («integrantes: 8 adentro, 2 esperan, 6 habilitados (espera p50 4,1 s), …») y en
+`informe.json`: `integrantes` (la ficha de cada uno: entró, cuánto esperó que lo habiliten,
+si pidió la palabra y en cuánto se la dieron, en cuánto se conectaron su cámara y su
+micrófono, cada voto con su confirmación, sus cortes y si volvió habilitado, si quedó
+bloqueado, los rechazos de la sala) y `asamblea` (el resumen y las latencias en p50/p95/máx).
+Ver `perfiles/integrantes.json`.
+
 ## Perfiles
 
 Todo lo de la línea de comandos se puede poner en un JSON (`--perfil archivo.json`), con las
@@ -130,6 +186,7 @@ mismas claves sin los guiones, y además **grupos** con roles y proporciones. Ve
 - `sala-50.json`: 50 que publican 720p y se ven todos en mosaico.
 - `rampa.json`: entra de a 10 cada 30 s hasta encontrar el límite (CPU, pérdida, decodificados, fallidos).
 - `asamblea-2000.json`: 20 oradores, 80 micrófonos, 1900 que miran; para varias máquinas.
+- `integrantes.json`: los integrantes de una asamblea por la sesión remota (con `--integrantes`).
 
 Atajos de la línea de comandos: `--participantes N --publicadores N|P% --solo-audio N|P%`
 (el resto solo mira), `--video 720p|WxH@fps|archivo.y4m`, `--audio si|no|archivo.wav`,

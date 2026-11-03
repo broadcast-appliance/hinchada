@@ -3,6 +3,7 @@
 // ============================================================================
 #include "Informe.hpp"
 
+#include "Integrantes.hpp"
 #include "Plataforma.hpp"
 
 #include <algorithm>
@@ -74,6 +75,13 @@ std::string Informe::consola(const Instantanea& s, int mostrar) {
     if (s.trabajadores > 1) o << "  [" << s.trabajadores << " trabajadores]";
     if (s.trabajadoresAtrasados > 0) o << "  [" << s.trabajadoresAtrasados << " atrasados: su máquina no da abasto]";
     o << "\n";
+    {
+        // Los integrantes de la asamblea: lo que pasa con la sesión (no solo la red).
+        std::vector<json> fichas;
+        for (const MuestraParticipante& p : s.participantes)
+            if (p.integrante.is_object()) fichas.push_back(p.integrante);
+        if (!fichas.empty()) o << "   " << lineaIntegrantes(resumenIntegrantes(fichas)) << "\n";
+    }
     std::snprintf(b, sizeof b, "   red WebRTC  ↑ %s Mbps (video %s, audio %s)  ↓ %s Mbps (video %s, audio %s)  señal ↑%.0f ↓%.0f kbps\n",
                   mbps(t.subidaKbps).c_str(), mbps(t.videoSubidaKbps).c_str(), mbps(t.audioSubidaKbps).c_str(),
                   mbps(t.bajadaKbps).c_str(), mbps(t.videoBajadaKbps).c_str(), mbps(t.audioBajadaKbps).c_str(),
@@ -179,6 +187,7 @@ void Informe::muestra(const Instantanea& s) {
                   {"totales", aJson(s.totales)}, {"maquinas", maq},  {"servidor", s.servidor},
                   {"rttP95", s.rttP95}, {"participantes", ps}};
     for (const MuestraParticipante& pa : s.participantes) {
+        if (pa.integrante.is_object()) integrantes_[pa.identidad] = pa.integrante; // la última ficha de cada uno
         if (pa.codecSubida.empty() && pa.codecBajada.empty()) continue;
         auto& c = codecs_[pa.identidad];
         if (!pa.codecSubida.empty()) c.first = pa.codecSubida;
@@ -588,6 +597,20 @@ void Informe::terminar(const json& extra) {
     for (const auto& [s, t] : notas_) notas.push_back({{"s", s}, {"texto", t}});
     json j = {{"programa", "hinchada"}, {"inicio", inicio_},  {"perfil", aJson(o_)},
               {"resumen", resumen()},   {"codecs", codecs()}, {"notas", notas}, {"series", series}};
+    if (!integrantes_.empty()) {
+        // Lo que le pasó a cada integrante (su última ficha) y el resumen de la sesión.
+        std::vector<json> fichas;
+        json lista = json::array();
+        for (const auto& [id, f] : integrantes_) {
+            fichas.push_back(f);
+            json x = f;
+            x["identidad"] = id;
+            lista.push_back(x);
+        }
+        j["asamblea"] = resumenIntegrantes(fichas);
+        j["integrantes"] = lista;
+        if (!o_.silencioso) std::cout << "hinchada: " << lineaIntegrantes(j["asamblea"]) << "\n";
+    }
     for (const auto& [k, v] : extra.items()) j[k] = v;
     escribirArchivo(carpeta_ / "informe.json", j.dump(2) + "\n");
     escribirArchivo(carpeta_ / "informe.html", html());

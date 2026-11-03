@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <set>
 #include <sstream>
 
@@ -154,6 +155,66 @@ int leerCantidad(const std::string& s, int total) {
     return std::max(0, std::atoi(s.c_str()));
 }
 
+double leerPorcentaje(const std::string& s) {
+    if (s.empty()) return -1;
+    char* fin = nullptr;
+    const double v = std::strtod(s.c_str(), &fin);
+    if (fin == s.c_str() || !std::isfinite(v)) return -1;
+    const std::string resto(fin);
+    if (!resto.empty() && resto != "%") return -1;
+    return v < 0 || v > 100 ? -1 : v;
+}
+
+bool leerProporciones(const std::string& s, std::vector<std::pair<std::string, double>>& out, std::string& error) {
+    out.clear();
+    if (s.empty() || s == "azar" || s == "parejo") return true;
+    // Los nombres cortos de la boleta de la central: «si» es afirmativo, «no» negativo.
+    static const std::map<std::string, std::string> alias = {
+        {"si", "afirmativo"}, {"sí", "afirmativo"}, {"no", "negativo"}, {"abs", "abstencion"}, {"abstención", "abstencion"},
+        {"np", "no_participa"}, {"nppv", "no_participa"}};
+    double suma = 0;
+    for (const std::string& par : partir(s, ',')) {
+        const std::size_t dos = par.find(':');
+        if (dos == std::string::npos || dos == 0) {
+            error = "--voto: «opcion:proporcion,…» (p. ej. afirmativo:60,negativo:30,abstencion:10) o «azar»";
+            return false;
+        }
+        std::string id = par.substr(0, dos);
+        std::transform(id.begin(), id.end(), id.begin(), ::tolower);
+        if (const auto it = alias.find(id); it != alias.end()) id = it->second;
+        char* fin = nullptr;
+        const std::string num = par.substr(dos + 1);
+        const double v = std::strtod(num.c_str(), &fin);
+        if (fin == num.c_str() || *fin != '\0' || !std::isfinite(v) || v < 0) {
+            error = "--voto: la proporción de «" + id + "» no es un número positivo";
+            return false;
+        }
+        for (const auto& [k, x] : out)
+            if (k == id) {
+                error = "--voto: «" + id + "» está dos veces";
+                return false;
+            }
+        out.emplace_back(id, v);
+        suma += v;
+    }
+    if (suma <= 0) {
+        error = "--voto: alguna opción tiene que tener proporción mayor que cero";
+        return false;
+    }
+    return true;
+}
+
+std::string textoProporciones(const std::vector<std::pair<std::string, double>>& p) {
+    if (p.empty()) return "azar";
+    std::string s;
+    for (const auto& [k, v] : p) {
+        std::ostringstream n;
+        n << v;
+        s += (s.empty() ? "" : ",") + k + ":" + n.str();
+    }
+    return s;
+}
+
 bool aplicarPerfil(const json& j, Opciones& o, std::string& error) {
     if (!j.is_object()) {
         error = "el perfil tiene que ser un objeto JSON";
@@ -255,6 +316,31 @@ bool aplicarPerfil(const json& j, Opciones& o, std::string& error) {
         else if (k == "trabajadores") o.trabajadores = std::max(0, std::atoi(s.c_str()));
         else if (k == "nombre") o.nombre = s;
         else if (k == "abierto") o.abierto = siNo(s, true);
+        else if (k == "integrantes") o.integrantesArchivo = s;
+        else if (k == "afuera" || k == "piden-palabra" || k == "votan" || k == "reconectan" || k == "pin-errado" ||
+                 k == "con-usuario") {
+            const double p = leerPorcentaje(s);
+            if (p < 0) {
+                error = "--" + k + ": un porcentaje entre 0 y 100 (no «" + s + "»)";
+                return false;
+            }
+            (k == "afuera"          ? o.guion.afueraPct
+             : k == "piden-palabra" ? o.guion.pidenPalabraPct
+             : k == "votan"         ? o.guion.votanPct
+             : k == "reconectan"    ? o.guion.reconectanPct
+             : k == "pin-errado"    ? o.guion.pinErradoPct
+                                    : o.guion.conUsuarioPct) = p;
+        } else if (k == "pin-errado-intentos") {
+            const int n = std::atoi(s.c_str());
+            if (n < 1 || n > 20) {
+                error = "--pin-errado-intentos: de 1 a 20";
+                return false;
+            }
+            o.guion.pinErradoIntentos = n;
+        } else if (k == "voto") {
+            if (!leerProporciones(s, o.guion.voto, error)) return false;
+        } else if (k == "programa") o.guion.programa = siNo(s, true);
+        else if (k == "fotos") o.guion.fotos = siNo(s, true);
         else {
             error = "opción desconocida: " + k;
             return false;
@@ -281,6 +367,7 @@ bool aplicarPerfil(const json& j, Opciones& o, std::string& error) {
         // Atajo: hasta tres grupos (publicadores, solo audio, suscriptores) con lo común.
         const int total = grupoCli.contains("participantes") ? std::atoi(comoTexto(grupoCli["participantes"]).c_str())
                                                              : (o.grupos.empty() ? 2 : totalParticipantes(o));
+        if (grupoCli.contains("participantes")) o.pedidos = total;
         json comun = json::object();
         for (const char* k : {"video", "simulcast", "codec", "suscribir", "vista", "calidad"})
             if (grupoCli.contains(k)) comun[k] = grupoCli[k];
@@ -411,8 +498,12 @@ bool leerOpciones(int argc, char** argv, Opciones& o, std::string& error) {
         const auto abs = std::filesystem::absolute(o.grabadoArchivo, ec); // los trabajadores corren en otra carpeta
         if (!ec) o.grabadoArchivo = abs.string();
     }
-    if (o.servidor != "livekit" && o.servidor != "gateway") {
-        error = "servidor: «livekit» o «gateway»";
+    if (o.servidor != "livekit" && o.servidor != "gateway" && o.servidor != "integrantes") {
+        error = "servidor: «livekit», «gateway» o «integrantes»";
+        return false;
+    }
+    if (o.servidor == "integrantes" && o.integrantesArchivo.empty() && (o.comando == "correr" || o.comando == "coordinar")) {
+        error = "--servidor integrantes necesita --integrantes ARCHIVO.json (las credenciales que da la app)";
         return false;
     }
     if (o.claveCoordinacion.empty())
@@ -468,6 +559,18 @@ json aJson(const Opciones& o) {
             {"vigilar", o.vigilar},
             {"prometheus", o.prometheus},
             {"detalle", o.detalle},
+            // Integrantes: el archivo (con los secretos) NO va: solo de dónde salen.
+            {"integrantes", o.integrantesArchivo},
+            {"afuera", o.guion.afueraPct},
+            {"piden-palabra", o.guion.pidenPalabraPct},
+            {"votan", o.guion.votanPct},
+            {"voto", textoProporciones(o.guion.voto)},
+            {"reconectan", o.guion.reconectanPct},
+            {"pin-errado", o.guion.pinErradoPct},
+            {"pin-errado-intentos", o.guion.pinErradoIntentos},
+            {"con-usuario", o.guion.conUsuarioPct},
+            {"programa", o.guion.programa},
+            {"fotos", o.guion.fotos},
             {"grupos", gs}};
 }
 
@@ -524,7 +627,10 @@ USO
                                         y la definición de cada capa en el centro)
 
 SERVIDOR
-  --servidor livekit|gateway   (livekit)
+  --servidor livekit|gateway|integrantes   (livekit)
+                               integrantes: los de la asamblea por la sesión remota del gateway
+                               (/ws?sesion: link + PIN o usuario + contraseña, la espera hasta que
+                               los habilitan, la palabra, el voto); ver INTEGRANTES abajo
   --url ws://host:7880         LiveKit; para el gateway, https://host:puerto
   --sala NOMBRE                (carga)
   --api-key KEY                el secreto: variable LIVEKIT_API_SECRET, --secreto-env VAR o --credencial NOMBRE
@@ -553,6 +659,23 @@ PARTICIPANTES
                                capa llega a cada celda (si). En --modo grabado va adentro del .hgr: si el
                                archivo se grabó de la otra forma, se graba de nuevo solo
   --perfil archivo.json        todo lo anterior y grupos con proporciones (ver la documentación)
+
+INTEGRANTES (--servidor integrantes --url https://host:puerto --inseguro)
+  --integrantes ARCHIVO.json   las credenciales de cada uno (las arma la app: Asamblea → Conexiones
+                               remotas → Prueba de asamblea); entran todos los del archivo (o
+                               --participantes N, los primeros N)
+  --afuera P%                  dicen estar afuera (solo los integrantes de prueba de la app)   (0)
+  --piden-palabra P%           habilitados, piden la palabra en algún momento               (30)
+  --votan P%                   votan cuando se abre una votación                            (90)
+  --voto azar|afirmativo:60,negativo:30,abstencion:10   cómo votan (azar: parejo)
+  --reconectan P%              se les corta la red una vez y vuelven con su aparato         (10)
+  --pin-errado P%              prueban primero con el PIN errado                            (0)
+  --pin-errado-intentos N      cuántas veces (5: el gateway los bloquea 15 minutos)         (5)
+  --con-usuario P%             entran con usuario y contraseña en vez del link              (0)
+  --programa si|no             habilitados, reciben el programa como la página              (si)
+  --fotos si|no                mandan la foto de su cámara (con su número)                  (si)
+  Con la palabra mandan cámara (dos capas, su número en el video) y micrófono como la página;
+  todo lo que pasó con cada uno queda en informe.json («integrantes» y «asamblea»).
 
 ESCALA
   --modo real|compartido|grabado

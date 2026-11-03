@@ -42,6 +42,25 @@ struct Grupo {
     std::string calidad = "720p";
 };
 
+/// Lo que hacen los integrantes de la asamblea (--servidor integrantes): cuántos de cada
+/// cosa, en % del total. A quién le toca cada cosa sale del número de cada uno (toca(),
+/// Integrantes.hpp): es igual en todas las corridas y en todos los procesos, y el % es
+/// exacto (30 % de 10 son 3).
+struct Guion {
+    double afueraPct = 0;          ///< dicen estar afuera (solo con credenciales de prueba)
+    double pidenPalabraPct = 30;   ///< piden la palabra una vez habilitados
+    double votanPct = 90;          ///< votan cuando hay una votación abierta
+    /// Cómo votan: id de la opción -> proporción («afirmativo:60,negativo:30,abstencion:10»).
+    /// Vacío = al azar, parejo entre las que ofrece la votación.
+    std::vector<std::pair<std::string, double>> voto;
+    double reconectanPct = 10;     ///< se les corta la red una vez y vuelven
+    double pinErradoPct = 0;       ///< entran primero con el PIN (o la contraseña) errado
+    int pinErradoIntentos = 5;     ///< cuántas veces: con 5 (el tope del gateway) quedan bloqueados
+    double conUsuarioPct = 0;      ///< entran con usuario y contraseña en vez del link y el PIN
+    bool programa = true;          ///< habilitados, reciben el programa (la vista de la página)
+    bool fotos = true;             ///< mandan la foto de su cámara (1 por s esperando, cada 3 s habilitados)
+};
+
 struct Limites { ///< cuándo una rampa encontró el techo
     double cpuLibreMin = 10;     ///< % de CPU libre del probador (o del servidor si se mide)
     double perdidaMax = 5;       ///< % de paquetes perdidos
@@ -54,7 +73,11 @@ struct Opciones {
     std::string subcomando;         ///< para «clave»: guardar, borrar
 
     // Servidor
-    std::string servidor = "livekit"; ///< livekit | gateway
+    std::string servidor = "livekit"; ///< livekit | gateway | integrantes (la sesión remota del gateway)
+    /// --servidor integrantes: el JSON con la credencial de cada integrante (lo arma la app:
+    /// Asamblea → Conexiones remotas → Prueba de asamblea). Ver Integrantes.hpp.
+    std::string integrantesArchivo;
+    Guion guion;
     std::string url;                  ///< ws(s)://host:puerto (LiveKit) o https://host:puerto (gateway)
     std::string sala = "carga";
     std::string apiKey;
@@ -89,6 +112,7 @@ struct Opciones {
     std::string videoArchivo;      ///< .y4m
     std::string audioArchivo;      ///< .wav
     std::vector<Grupo> grupos;
+    int pedidos = 0;               ///< lo que se dio en --participantes (0: no se dio)
     std::string prefijo = "carga"; ///< de las identidades: carga-0001…
 
     // Tiempos
@@ -134,6 +158,13 @@ double leerDuracion(const std::string& s);
 bool leerResolucion(const std::string& s, int& ancho, int& alto, int& fps);
 /// «10», «25%» sobre `total`.
 int leerCantidad(const std::string& s, int total);
+/// Un porcentaje («30», «30%»), entre 0 y 100. −1 si no se entiende.
+double leerPorcentaje(const std::string& s);
+/// «afirmativo:60,negativo:30,abstencion:10» (también «si», «no», «abs») o «azar» (vacío).
+/// false con `error`.
+bool leerProporciones(const std::string& s, std::vector<std::pair<std::string, double>>& out, std::string& error);
+/// Lo contrario de leerProporciones (para el perfil de los trabajadores y el informe).
+std::string textoProporciones(const std::vector<std::pair<std::string, double>>& p);
 
 std::string ayuda();
 

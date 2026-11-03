@@ -1,0 +1,18 @@
+{
+  "// ": "Integrantes de una asamblea por la sesión remota del gateway (README: «Integrantes de la asamblea»). Las credenciales, en el archivo que da la app (--integrantes).",
+  "servidor": "integrantes",
+  "modo": "grabado",
+  "durante": "5m",
+  "entrada-cada": "1s",
+  "afuera": 20,
+  "piden-palabra": 30,
+  "votan": 90,
+  "voto": "afirmativo:60,negativo:30,abstencion:10",
+  "reconectan": 10,
+  "pin-errado": 10,
+  "pin-errado-intentos": 5,
+  "con-usuario": 20,
+  "programa": true,
+  "fotos": true,
+  "vigilar": "ba-gateway,ba-app"
+}

@@ -74,7 +74,9 @@ void Carga::agregar(const std::vector<Asignado>& as) {
             std::lock_guard<std::mutex> l(mu_);
             if (terminado_) return;
             Fabrica& f = *fabricas_[participantes_.size() % fabricas_.size()];
-            p = ctx_.o.servidor == "gateway" ? crearGateway(ctx_, a, g, f) : crearLiveKit(ctx_, a, g, f);
+            p = ctx_.o.servidor == "gateway"       ? crearGateway(ctx_, a, g, f)
+                : ctx_.o.servidor == "integrantes" ? crearIntegrante(ctx_, a, g, f)
+                                                   : crearLiveKit(ctx_, a, g, f);
             participantes_.push_back(p);
         }
         p->arrancar();

@@ -220,6 +220,8 @@ struct Director::Impl {
     std::string secreto;
     Informe& informe;
     Sistema sistema;
+    /// --servidor integrantes: la credencial de cada uno (va en su Asignado::token).
+    std::vector<json> integrantes;
 
     struct Trabajador {
         std::string nombre, maquina;
@@ -404,6 +406,8 @@ struct Director::Impl {
             a.token = tokenLiveKit(o.apiKey, secreto, a.identidad, a.identidad, p, 12 * 3600);
         } else if (o.servidor == "gateway") {
             a.token = secreto; // el PIN de la sala: cada uno pide su token de un solo uso
+        } else if (o.servidor == "integrantes" && i < static_cast<int>(integrantes.size())) {
+            a.token = integrantes[static_cast<std::size_t>(i)].dump(); // su link y PIN (o usuario y contraseña)
         }
         return a;
     }
@@ -527,6 +531,8 @@ Director::~Director() {
     for (auto& t : d_->lectores) t.join();
     if (d_->promHilo.joinable()) d_->promHilo.join();
 }
+
+void Director::ponerIntegrantes(std::vector<json> lista) { d_->integrantes = std::move(lista); }
 
 void Director::agregarLocal(Motor* m, int capacidad) {
     auto t = std::make_shared<Impl::Trabajador>();

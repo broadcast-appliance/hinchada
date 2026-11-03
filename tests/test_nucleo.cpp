@@ -7,6 +7,7 @@
 #include "Generadores.hpp"
 #include "Grabacion.hpp"
 #include "Informe.hpp"
+#include "Integrantes.hpp"
 #include "LiveKitProto.hpp"
 #include "Metricas.hpp"
 #include "Opciones.hpp"
@@ -19,6 +20,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 
@@ -450,7 +452,130 @@ static void sistema() {
     CHEQUEAR(m.nucleos > 0 && m.ramTotalMb > 0 && !m.procesos.empty() && m.procesos[0].rssMb > 0);
 }
 
+/// Los integrantes de la asamblea: el guion (perfil y línea de comandos), a quién le toca
+/// qué, el voto, las credenciales, la foto y el resumen.
+static void integrantes() {
+    // Porcentajes y proporciones.
+    CHEQUEAR(leerPorcentaje("30") == 30 && leerPorcentaje("12.5%") == 12.5 && leerPorcentaje("0") == 0);
+    CHEQUEAR(leerPorcentaje("101") < 0 && leerPorcentaje("-1") < 0 && leerPorcentaje("mucho") < 0 && leerPorcentaje("") < 0);
+    std::vector<std::pair<std::string, double>> p;
+    std::string err;
+    CHEQUEAR(leerProporciones("si:60,no:30,abs:10", p, err) && p.size() == 3);
+    CHEQUEAR(p[0].first == "afirmativo" && p[1].first == "negativo" && p[2].first == "abstencion" && p[0].second == 60);
+    CHEQUEAR(textoProporciones(p) == "afirmativo:60,negativo:30,abstencion:10");
+    CHEQUEAR(leerProporciones("azar", p, err) && p.empty() && textoProporciones(p) == "azar");
+    CHEQUEAR(!leerProporciones("afirmativo", p, err));
+    CHEQUEAR(!leerProporciones("si:-1", p, err));
+    CHEQUEAR(!leerProporciones("si:0,no:0", p, err));
+    CHEQUEAR(!leerProporciones("si:1,afirmativo:2", p, err)); // la misma opción dos veces
+
+    // El perfil: todas las claves del guion, y que vuelvan iguales por aJson (los trabajadores).
+    Opciones o;
+    const nlohmann::json perfil = {{"servidor", "integrantes"}, {"integrantes", "/tmp/x.json"}, {"afuera", "20%"},
+                                   {"piden-palabra", 50},       {"votan", "80"},              {"voto", "si:2,no:1"},
+                                   {"reconectan", 10},          {"pin-errado", 10},           {"pin-errado-intentos", 3},
+                                   {"con-usuario", 25},         {"programa", false},          {"fotos", "no"}};
+    CHEQUEAR(aplicarPerfil(perfil, o, err));
+    CHEQUEAR(o.servidor == "integrantes" && o.integrantesArchivo == "/tmp/x.json");
+    CHEQUEAR(o.guion.afueraPct == 20 && o.guion.pidenPalabraPct == 50 && o.guion.votanPct == 80);
+    CHEQUEAR(o.guion.voto.size() == 2 && o.guion.voto[0].first == "afirmativo" && o.guion.voto[1].second == 1);
+    CHEQUEAR(o.guion.reconectanPct == 10 && o.guion.pinErradoPct == 10 && o.guion.pinErradoIntentos == 3);
+    CHEQUEAR(o.guion.conUsuarioPct == 25 && !o.guion.programa && !o.guion.fotos);
+    Opciones o2;
+    CHEQUEAR(aplicarPerfil(aJson(o), o2, err));
+    CHEQUEAR(o2.guion.afueraPct == 20 && o2.guion.voto == o.guion.voto && o2.guion.pinErradoIntentos == 3 && !o2.guion.programa);
+    Opciones mal;
+    CHEQUEAR(!aplicarPerfil({{"votan", "150"}}, mal, err));
+    CHEQUEAR(!aplicarPerfil({{"pin-errado-intentos", 0}}, mal, err));
+    CHEQUEAR(!aplicarPerfil({{"voto", "afirmativo"}}, mal, err));
+    {
+        // Sin el archivo de credenciales no arranca; con él, --participantes queda anotado.
+        Opciones sin;
+        const char* argv[] = {"hinchada", "--servidor", "integrantes", "--url", "https://127.0.0.1:8789"};
+        CHEQUEAR(!leerOpciones(5, const_cast<char**>(argv), sin, err));
+        Opciones con;
+        const char* argv2[] = {"hinchada", "--servidor", "integrantes", "--url", "https://127.0.0.1:8789",
+                               "--integrantes", "x.json", "--participantes", "4", "--votan", "50%"};
+        CHEQUEAR(leerOpciones(11, const_cast<char**>(argv2), con, err) && con.pedidos == 4 && con.guion.votanPct == 50);
+    }
+
+    // A quién le toca: exacto, parejo y lo mismo siempre.
+    for (const int total : {1, 7, 10, 33, 100}) {
+        for (const double pct : {0.0, 10.0, 30.0, 50.0, 90.0, 100.0}) {
+            int n = 0;
+            for (int i = 0; i < total; ++i) n += toca(i, total, pct, 2) ? 1 : 0;
+            CHEQUEAR(n == static_cast<int>(std::floor(total * pct / 100.0 + 1e-9)));
+        }
+    }
+    CHEQUEAR(toca(3, 10, 30, 1) == toca(3, 10, 30, 1));
+    {
+        // Con distinto salto no les toca a los mismos.
+        int iguales = 0;
+        for (int i = 0; i < 10; ++i) iguales += toca(i, 10, 30, 0) && toca(i, 10, 30, 1) ? 1 : 0;
+        CHEQUEAR(iguales < 3);
+    }
+
+    // El voto: según las proporciones, entre las que se ofrecen.
+    const std::vector<std::string> ofrecidas = {"afirmativo", "negativo", "abstencion"};
+    const std::vector<std::pair<std::string, double>> prop = {{"afirmativo", 3}, {"negativo", 1}};
+    int si = 0, no = 0, abs = 0;
+    for (int k = 0; k < 400; ++k) {
+        const std::string v = elegirVoto(prop, ofrecidas, (k + 0.5) / 400.0);
+        si += v == "afirmativo";
+        no += v == "negativo";
+        abs += v == "abstencion";
+    }
+    CHEQUEAR(si == 300 && no == 100 && abs == 0);
+    CHEQUEAR(elegirVoto({}, ofrecidas, 0.0) == "afirmativo" && elegirVoto({}, ofrecidas, 0.99) == "abstencion");
+    CHEQUEAR(elegirVoto({{"no_participa", 1}}, ofrecidas, 0.5) == "negativo"); // no se ofrece: parejo
+    CHEQUEAR(elegirVoto(prop, {}, 0.5).empty());
+
+    // Las credenciales: del link (con el PIN adentro si vino así), o usuario y contraseña.
+    const std::string t(64, 'a');
+    CredencialIntegrante c;
+    CHEQUEAR(credencialDeJson({{"link", "https://10.0.0.2:8789/sesion/#i=prueba-01&t=" + t}, {"pin", "123456"}}, c));
+    CHEQUEAR(c.i == "prueba-01" && c.t == t && c.id == "prueba-01" && c.conLink() && !c.conUsuario());
+    CHEQUEAR(credencialDeJson({{"link", "https://x/sesion/#i=a&t=" + t + "&p=000111"}}, c) && c.pin == "000111");
+    CHEQUEAR(credencialDeJson({{"id", "b"}, {"usuario", "banca7"}, {"clave", "abcdefghjkmn"}}, c) && c.conUsuario() && !c.conLink());
+    CHEQUEAR(!credencialDeJson({{"id", "c"}, {"pin", "1"}}, c));
+    std::vector<nlohmann::json> lista;
+    CHEQUEAR(!leerIntegrantes({{"integrantes", nlohmann::json::array()}}, lista, err));
+    err.clear();
+    const nlohmann::json archivo = {{"version", 1},
+                                    {"integrantes", nlohmann::json::array({{{"i", "a"}, {"t", t}, {"pin", "1"}}, {{"id", "roto"}}})}};
+    CHEQUEAR(leerIntegrantes(archivo, lista, err) && lista.size() == 1 && !err.empty());
+
+    // La foto: un JPEG entero (SOI, JFIF, EOI), chico y distinto para cada uno.
+    const std::string f1 = fotoIntegrante(7, "P07"), f2 = fotoIntegrante(8, "P08");
+    CHEQUEAR(f1.size() > 500 && f1.size() < 64 * 1024);
+    CHEQUEAR(static_cast<unsigned char>(f1[0]) == 0xFF && static_cast<unsigned char>(f1[1]) == 0xD8);
+    CHEQUEAR(static_cast<unsigned char>(f1[f1.size() - 2]) == 0xFF && static_cast<unsigned char>(f1[f1.size() - 1]) == 0xD9);
+    CHEQUEAR(f1.substr(6, 4) == "JFIF" && f1 != f2);
+    CHEQUEAR(jpegGris({}, 0, 0).empty());
+    // Para mirarla con un visor: HINCHADA_FOTO_PRUEBA=/ruta/foto.jpg
+    if (const char* d = std::getenv("HINCHADA_FOTO_PRUEBA")) escribirArchivo(d, f1);
+
+    // El resumen.
+    const std::vector<nlohmann::json> fichas = {
+        {{"estado", "habilitado"}, {"entroMs", 200}, {"esperaHabilitacionMs", 4000}, {"lugar", "sala"}, {"pidioPalabra", true},
+         {"palabras", 1}, {"palabraTrasMs", 9000}, {"mediosMs", 300},
+         {"votos", nlohmann::json::array({{{"numero", 1}, {"opcion", "afirmativo"}, {"ok", true}, {"ackMs", 40},
+                                            {"trasAperturaMs", 2000}}})},
+         {"cortes", 1}, {"volvioHabilitado", true}},
+        {{"estado", "esperando"}, {"entroMs", 300}, {"esperaHabilitacionMs", -1}, {"lugar", "afuera"},
+         {"votos", nlohmann::json::array({{{"numero", 1}, {"opcion", "negativo"}, {"ok", false}}})}},
+        {{"estado", "bloqueado"}, {"entroMs", -1}, {"bloqueado", true}}};
+    const nlohmann::json r = resumenIntegrantes(fichas);
+    CHEQUEAR(r["integrantes"] == 3 && r["entraron"] == 2 && r["habilitados"] == 1 && r["esperando"] == 1);
+    CHEQUEAR(r["bloqueados"] == 1 && r["afuera"] == 1 && r["pidieronPalabra"] == 1 && r["tuvieronPalabra"] == 1);
+    CHEQUEAR(r["votaron"] == 1 && r["votos"] == 1 && r["votosRechazados"] == 1 && r["porOpcion"]["afirmativo"] == 1);
+    CHEQUEAR(r["cortesSimulados"] == 1 && r["volvieronHabilitados"] == 1);
+    CHEQUEAR(r["latencias"]["esperaHabilitacionS"]["p50"] == 4.0 && r["latencias"]["entrarMs"]["n"] == 2);
+    CHEQUEAR(lineaIntegrantes(r).find("2 adentro") != std::string::npos);
+}
+
 int main() {
+    integrantes();
     protobuf();
     livekit();
     token();

@@ -18,7 +18,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(StreamEntrada, pista, de, tipo, 
                                                 cortado, decodifica, codec, nackEnviados, pliEnviados, bufferMs, edadMs)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(MuestraParticipante, identidad, grupo, estado, subidaKbps, bajadaKbps,
                                                 rttMs, bweSalidaKbps, senalRttMs, dynacast, reconexiones, unionMs, error,
-                                                codecSubida, codecBajada, camino, primerCuadroMs, salidas, entradas)
+                                                codecSubida, codecBajada, camino, primerCuadroMs, salidas, entradas,
+                                                integrante)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(RetornoRecibido, nack, pli, bufferMsSuma, bufferN, resoluciones, fpsMin,
                                                 primerCuadroMsSuma, primerCuadroN, primerCuadroMsMax, edadAudioMsSuma, edadVideoMsSuma,
                                                 edadAudioN, edadVideoN, edadAudioMsMax, edadVideoMsMax)

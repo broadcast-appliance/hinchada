@@ -100,7 +100,7 @@ find_package(Threads REQUIRED)
 
 # --- El núcleo: todo lo que no toca libwebrtc (se prueba solo) ----------------------
 add_library(hinchada_nucleo STATIC
-    src/Credenciales.cpp src/Generadores.cpp src/Grabacion.cpp src/Informe.cpp src/LiveKitProto.cpp src/Metricas.cpp
+    src/Credenciales.cpp src/Generadores.cpp src/Grabacion.cpp src/Informe.cpp src/Integrantes.cpp src/LiveKitProto.cpp src/Metricas.cpp
     src/Opciones.cpp src/Plataforma.cpp src/Protobuf.cpp src/Coordinacion.cpp src/Simulcast.cpp src/Sistema.cpp
     src/Token.cpp src/Ws.cpp)
 target_include_directories(hinchada_nucleo PUBLIC src)
@@ -144,7 +144,7 @@ else()
     target_link_libraries(webrtc_sdk INTERFACE "${WRTC_LIB}" Threads::Threads ${CMAKE_DL_LIBS} rt m)
 endif()
 
-set(HINCHADA_RTC src/Rtc.cpp src/Grabado.cpp src/Participantes.cpp src/ParticipanteLiveKit.cpp src/ParticipanteGateway.cpp
+set(HINCHADA_RTC src/Rtc.cpp src/Grabado.cpp src/Participantes.cpp src/ParticipanteLiveKit.cpp src/ParticipanteGateway.cpp src/ParticipanteIntegrante.cpp
                  src/Carga.cpp src/main.cpp)
 if(APPLE)
     list(APPEND HINCHADA_RTC src/CodecsMac.mm)

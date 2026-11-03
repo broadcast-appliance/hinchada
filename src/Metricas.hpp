@@ -85,6 +85,9 @@ struct MuestraParticipante {
     double primerCuadroMs = -1;
     std::vector<StreamSalida> salidas;
     std::vector<StreamEntrada> entradas;
+    /// --servidor integrantes: su ficha (lo que le pasó: entró, esperó, lo habilitaron, pidió
+    /// la palabra, votó…; ParticipanteIntegrante). null en los demás.
+    nlohmann::json integrante;
 };
 
 /// Lo que recibe cada invitado de vuelta (el retorno del gateway): sumable.
