@@ -4,6 +4,7 @@
 #include "Grabado.hpp"
 
 #include "Generadores.hpp"
+#include "H264Lazo.hpp"
 #include "Plataforma.hpp"
 #include "Rtc.hpp"
 
@@ -19,6 +20,13 @@
 #include "modules/video_coding/include/video_error_codes.h"
 #include "modules/video_coding/utility/simulcast_rate_allocator.h"
 #include "rtc_base/time_utils.h"
+#include "third_party/libvpx/source/libvpx/vpx/vp8cx.h"
+#include "third_party/libvpx/source/libvpx/vpx/vpx_encoder.h"
+#include "third_party/opus/src/include/opus.h"
+
+#ifdef __APPLE__
+#include "CodecsMac.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -27,6 +35,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <mutex>
 
@@ -72,102 +81,171 @@ absl::optional<webrtc::SdpVideoFormat> formatoPara(const std::vector<webrtc::Sdp
 }
 
 // --- Grabar ---------------------------------------------------------------------------
+//
+// Cada pista es un LOOP de n cuadros sin cuadro clave adentro, más las ENTRADAS: un
+// cuadro clave cada `entradaCada` cuadros de fase (el de la fase 0 es el de entrada; los
+// otros, para responder un PLI/FIR sin esperar la vuelta). Ver Grabacion.hpp.
 
-/// Junta lo que sale de un codificador (libvpx lo da adentro de Encode; VideoToolbox, en otro hilo).
-struct Junta : webrtc::EncodedImageCallback {
-    std::mutex mu;
-    std::condition_variable cv;
-    std::vector<std::pair<std::vector<std::uint8_t>, bool>> cuadros;
-    Result OnEncodedImage(const webrtc::EncodedImage& img, const webrtc::CodecSpecificInfo*) override {
-        std::lock_guard<std::mutex> l(mu);
-        cuadros.emplace_back(std::vector<std::uint8_t>(img.data(), img.data() + img.size()),
-                             img._frameType == webrtc::VideoFrameType::kVideoFrameKey);
-        cv.notify_all();
-        return Result(Result::OK);
+enum class TipoCuadro { Clave, P, Costura };
+
+/// VP8 con libvpx directo (no el envoltorio de libwebrtc): las banderas por cuadro
+/// eligen las referencias. Los P usan solo el cuadro anterior; la costura, solo el golden
+/// (el clave de entrada, que ningún P toca). Nada actualiza las probabilidades para los
+/// cuadros que siguen (NO_UPD_ENTROPY): cada cuadro se lee igual venga de donde venga.
+/// Los claves se acotan con max-intra-bitrate (en % del cuadro promedio): topeClave().
+class Vp8Lazo {
+   public:
+    ~Vp8Lazo() {
+        if (abierto_) vpx_codec_destroy(&ctx_);
+        if (img_) vpx_img_free(img_);
     }
+    bool abrir(int ancho, int alto, int fps, int kbps, double claveMax, std::string& error) {
+        vpx_codec_enc_cfg_t cfg;
+        if (vpx_codec_enc_config_default(vpx_codec_vp8_cx(), &cfg, 0) != VPX_CODEC_OK) {
+            error = "libvpx: sin configuración de VP8";
+            return false;
+        }
+        cfg.g_w = static_cast<unsigned>(ancho);
+        cfg.g_h = static_cast<unsigned>(alto);
+        cfg.g_timebase = {1, fps};
+        cfg.g_threads = 1;
+        cfg.g_lag_in_frames = 0;
+        cfg.g_error_resilient = 0;
+        cfg.g_pass = VPX_RC_ONE_PASS;
+        cfg.rc_end_usage = VPX_CBR;
+        cfg.rc_target_bitrate = static_cast<unsigned>(kbps);
+        cfg.rc_min_quantizer = 2;
+        cfg.rc_max_quantizer = 56;
+        cfg.rc_undershoot_pct = 100;
+        cfg.rc_overshoot_pct = 15;
+        cfg.rc_buf_initial_sz = 500;
+        cfg.rc_buf_optimal_sz = 600;
+        cfg.rc_buf_sz = 1000;
+        cfg.rc_dropframe_thresh = 0; // ningún cuadro descartado: el loop tiene todos
+        cfg.rc_resize_allowed = 0;
+        cfg.kf_mode = VPX_KF_DISABLED; // claves solo cuando se piden
+        cfg_ = cfg;
+        if (vpx_codec_enc_init(&ctx_, vpx_codec_vp8_cx(), &cfg, 0) != VPX_CODEC_OK) {
+            error = "libvpx no arrancó VP8 para " + std::to_string(alto) + "p";
+            return false;
+        }
+        abierto_ = true;
+        vpx_codec_control(&ctx_, VP8E_SET_CPUUSED, -6);
+        vpx_codec_control(&ctx_, VP8E_SET_NOISE_SENSITIVITY, 0u);
+        vpx_codec_control(&ctx_, VP8E_SET_STATIC_THRESHOLD, 1u);
+        vpx_codec_control(&ctx_, VP8E_SET_TOKEN_PARTITIONS, static_cast<int>(VP8_ONE_TOKENPARTITION));
+        topeClave(0);
+        img_ = vpx_img_alloc(nullptr, VPX_IMG_FMT_I420, static_cast<unsigned>(ancho), static_cast<unsigned>(alto), 1);
+        return img_ != nullptr;
+    }
+    /// El tope de los claves que siguen, en veces el cuadro promedio (0: sin tope).
+    void topeClave(double veces) {
+        vpx_codec_control(&ctx_, VP8E_SET_MAX_INTRA_BITRATE_PCT, static_cast<unsigned>(std::max(0.0, veces) * 100));
+    }
+    /// Cuantizador fijo (0..63) para los cuadros que siguen: calidad constante.
+    bool cuantizador(int q) {
+        cfg_.rc_min_quantizer = cfg_.rc_max_quantizer = static_cast<unsigned>(std::clamp(q, 0, 63));
+        return vpx_codec_enc_config_set(&ctx_, &cfg_) == VPX_CODEC_OK;
+    }
+    bool codificar(const CuadroI420& c, std::int64_t i, TipoCuadro tipo, std::vector<std::uint8_t>& out, bool& clave,
+                   std::string& error) {
+        for (int f = 0; f < c.alto; ++f)
+            std::memcpy(img_->planes[0] + static_cast<std::size_t>(f) * img_->stride[0], &c.y[static_cast<std::size_t>(f) * c.ancho],
+                        static_cast<std::size_t>(c.ancho));
+        for (int f = 0; f < c.alto / 2; ++f) {
+            std::memcpy(img_->planes[1] + static_cast<std::size_t>(f) * img_->stride[1],
+                        &c.u[static_cast<std::size_t>(f) * (c.ancho / 2)], static_cast<std::size_t>(c.ancho / 2));
+            std::memcpy(img_->planes[2] + static_cast<std::size_t>(f) * img_->stride[2],
+                        &c.v[static_cast<std::size_t>(f) * (c.ancho / 2)], static_cast<std::size_t>(c.ancho / 2));
+        }
+        vpx_enc_frame_flags_t fl = VP8_EFLAG_NO_UPD_ENTROPY;
+        if (tipo == TipoCuadro::Clave) fl |= VPX_EFLAG_FORCE_KF;
+        else if (tipo == TipoCuadro::P) fl |= VP8_EFLAG_NO_REF_GF | VP8_EFLAG_NO_REF_ARF | VP8_EFLAG_NO_UPD_GF | VP8_EFLAG_NO_UPD_ARF;
+        else fl |= VP8_EFLAG_NO_REF_LAST | VP8_EFLAG_NO_REF_ARF | VP8_EFLAG_NO_UPD_GF | VP8_EFLAG_NO_UPD_ARF;
+        if (vpx_codec_encode(&ctx_, img_, i, 1, fl, VPX_DL_REALTIME) != VPX_CODEC_OK) {
+            error = "libvpx no codificó el cuadro " + std::to_string(i);
+            return false;
+        }
+        out.clear();
+        vpx_codec_iter_t it = nullptr;
+        while (const vpx_codec_cx_pkt_t* p = vpx_codec_get_cx_data(&ctx_, &it))
+            if (p->kind == VPX_CODEC_CX_FRAME_PKT) {
+                const auto* b = static_cast<const std::uint8_t*>(p->data.frame.buf);
+                out.insert(out.end(), b, b + p->data.frame.sz);
+                clave = (p->data.frame.flags & VPX_FRAME_IS_KEY) != 0;
+            }
+        if (out.empty()) {
+            error = "libvpx no entregó el cuadro " + std::to_string(i);
+            return false;
+        }
+        return true;
+    }
+
+   private:
+    vpx_codec_enc_cfg_t cfg_{};
+    vpx_codec_ctx_t ctx_{};
+    vpx_image_t* img_ = nullptr;
+    bool abierto_ = false;
 };
 
-bool grabarPista(webrtc::VideoEncoderFactory& fab, const webrtc::SdpVideoFormat& formato, const CapaAGrabar& capa, int kbps,
-                 int pedidoKbps, int numero, double claveCadaS, double largoS, Grabacion& g, std::string& error) {
-    auto enc = fab.CreateVideoEncoder(formato);
-    if (!enc) {
-        error = "no hay codificador " + formato.name;
-        return false;
-    }
-    const webrtc::VideoCodecType tipo = tipoDe(formato.name);
-    webrtc::VideoCodec c;
-    c.codecType = tipo;
-    c.width = static_cast<uint16_t>(capa.ancho);
-    c.height = static_cast<uint16_t>(capa.alto);
-    c.maxFramerate = static_cast<uint32_t>(capa.fps);
-    c.startBitrate = c.maxBitrate = static_cast<unsigned>(pedidoKbps);
-    c.minBitrate = 30;
-    c.qpMax = 56;
-    c.numberOfSimulcastStreams = 1;
-    auto& ss = c.simulcastStream[0];
-    ss.width = c.width;
-    ss.height = c.height;
-    ss.maxFramerate = static_cast<float>(capa.fps);
-    ss.maxBitrate = ss.targetBitrate = c.maxBitrate;
-    ss.minBitrate = 30;
-    ss.qpMax = 56;
-    ss.active = true;
-    ss.numberOfTemporalLayers = 1;
-    c.mode = webrtc::VideoCodecMode::kRealtimeVideo;
-    if (tipo == webrtc::kVideoCodecVP8) {
-        *c.VP8() = webrtc::VideoEncoder::GetDefaultVp8Settings();
-        c.VP8()->numberOfTemporalLayers = 1;
-        c.VP8()->automaticResizeOn = false;
-        c.SetFrameDropEnabled(false); // un cuadro por cuadro: el loop tiene el ritmo justo
-        c.SetScalabilityMode(webrtc::ScalabilityMode::kL1T1);
-    } else if (tipo == webrtc::kVideoCodecH264) {
-        c.H264()->numberOfTemporalLayers = 1;
-        c.SetFrameDropEnabled(false);
-    }
-    const webrtc::VideoEncoder::Settings s(webrtc::VideoEncoder::Capabilities(false), 1, 1200);
-    if (enc->InitEncode(&c, s) != WEBRTC_VIDEO_CODEC_OK) {
-        error = "el codificador " + formato.name + " no arrancó para " + std::to_string(capa.alto) + "p";
-        return false;
-    }
-    Junta junta;
-    enc->RegisterEncodeCompleteCallback(&junta);
-    webrtc::SimulcastRateAllocator asignador(c);
-    enc->SetRates(webrtc::VideoEncoder::RateControlParameters(
-        asignador.Allocate(webrtc::VideoBitrateAllocationParameters(static_cast<uint32_t>(pedidoKbps * 1000), capa.fps)), capa.fps));
+CuadroGrabado agregar(Grabacion& g, const std::vector<std::uint8_t>& bytes, bool clave) {
+    CuadroGrabado cg;
+    cg.desde = static_cast<std::uint32_t>(g.datos.size());
+    cg.largo = static_cast<std::uint32_t>(bytes.size());
+    cg.clave = clave;
+    g.datos.insert(g.datos.end(), bytes.begin(), bytes.end());
+    return cg;
+}
 
-    const int cadaClave = std::max(1, static_cast<int>(std::lround(claveCadaS * capa.fps)));
-    // El loop: un número entero de períodos de cuadro clave (así los clave caen en los
-    // mismos lugares en todas las pistas del mismo fps, y el loop vuelve a uno).
-    const int n = std::max(cadaClave, static_cast<int>(std::lround(largoS * capa.fps)) / cadaClave * cadaClave);
+/// Busca el QP (o cuantizador) con el que `codificar(q)` da `objetivo` kbps: el loop se
+/// graba a calidad CONSTANTE (como los «ladrillos» normalizados): el clave de entrada y
+/// los P con el mismo QP, así la vuelta no tiene un cuadro que pese más por arrancar de
+/// otra calidad. `paso`: cuánto sube el QP para que la tasa baje a la mitad.
+template <typename F>
+bool buscarQp(int& q, int qMin, int qMax, double paso, double objetivo, F codificar, std::string& error) {
+    int mejorQ = q;
+    double mejorErr = 1e9;
+    std::vector<int> probados;
+    for (int intento = 0; intento < 7; ++intento) {
+        double kbps = 0;
+        if (!codificar(q, kbps, error)) return false;
+        probados.push_back(q);
+        const double err = std::abs(std::log2(std::max(1.0, kbps) / objetivo));
+        if (err < mejorErr) {
+            mejorErr = err;
+            mejorQ = q;
+        }
+        if (err < 0.06) break; // ±4 %
+        int siguiente = std::clamp(q + static_cast<int>(std::lround(paso * std::log2(kbps / objetivo))), qMin, qMax);
+        if (siguiente == q) siguiente = std::clamp(q + (kbps > objetivo ? 1 : -1), qMin, qMax);
+        if (std::find(probados.begin(), probados.end(), siguiente) != probados.end()) break;
+        q = siguiente;
+    }
+    if (q != mejorQ) {
+        q = mejorQ;
+        double kbps = 0;
+        if (!codificar(q, kbps, error)) return false;
+    }
+    return true;
+}
+
+/// Graba una pista: el loop (costura + P) y las entradas. Ver el comentario de arriba.
+/// `qp`: de dónde empezar a buscar (y el que quedó): las variantes con número arrancan del
+/// de su tasa común.
+bool grabarPista(const webrtc::SdpVideoFormat& formato, const CapaAGrabar& capa, int kbps, int numero, double claveMax,
+                 int& qp, Grabacion& g, std::string& error) {
+    const webrtc::VideoCodecType tipo = tipoDe(formato.name);
+    const int n = static_cast<int>(std::lround(g.largoS * capa.fps));
+    const int cada = std::clamp(static_cast<int>(std::lround(g.entradaCadaS * capa.fps)), 1, n);
     GeneradorVideo gen(capa.ancho, capa.alto);
     gen.periodico(n); // sin salto al dar la vuelta
     gen.numero(numero);
+    gen.sincronia(g.sincronia);
     // Su definición en el centro: se ve en la sala qué capa llega a cada celda.
     if (g.rotulo) gen.rotulo(RotuloCapa::detalle(capa.ancho, capa.alto, capa.fps, kbps));
-    CuadroI420 cuadro;
-    for (int i = 0; i < n; ++i) {
-        gen.cuadro(i, cuadro);
-        auto buf = webrtc::I420Buffer::Copy(cuadro.ancho, cuadro.alto, cuadro.y.data(), cuadro.ancho, cuadro.u.data(),
-                                            cuadro.ancho / 2, cuadro.v.data(), cuadro.ancho / 2);
-        const std::int64_t us = static_cast<std::int64_t>(i) * 1000000 / capa.fps;
-        const webrtc::VideoFrame f = webrtc::VideoFrame::Builder()
-                                         .set_video_frame_buffer(buf)
-                                         .set_timestamp_us(us)
-                                         .set_timestamp_rtp(static_cast<uint32_t>(static_cast<std::int64_t>(i) * 90000 / capa.fps))
-                                         .build();
-        std::vector<webrtc::VideoFrameType> tipos = {i % cadaClave == 0 ? webrtc::VideoFrameType::kVideoFrameKey
-                                                                         : webrtc::VideoFrameType::kVideoFrameDelta};
-        enc->Encode(f, &tipos);
-        // VideoToolbox entrega en otro hilo: se espera cada uno (así el orden queda).
-        std::unique_lock<std::mutex> l(junta.mu);
-        junta.cv.wait_for(l, std::chrono::milliseconds(500), [&] { return static_cast<int>(junta.cuadros.size()) > i; });
-    }
-    {
-        std::unique_lock<std::mutex> l(junta.mu);
-        junta.cv.wait_for(l, std::chrono::milliseconds(500), [&] { return static_cast<int>(junta.cuadros.size()) >= n; });
-    }
-    enc->Release();
-    std::lock_guard<std::mutex> l(junta.mu);
+    // Los cuadros de la fuente, una vez (se codifican varias veces buscando el QP).
+    std::vector<CuadroI420> fuente(static_cast<std::size_t>(n));
+    for (int k = 0; k < n; ++k) gen.cuadro(k, fuente[static_cast<std::size_t>(k)]);
     PistaGrabada p;
     p.codec = mayus(formato.name);
     for (const auto& [k, v] : formato.parameters) p.sdp[k] = v;
@@ -176,72 +254,265 @@ bool grabarPista(webrtc::VideoEncoderFactory& fab, const webrtc::SdpVideoFormat&
     p.fps = capa.fps;
     p.kbps = kbps;
     p.numero = numero;
-    bool empezo = false;
-    for (auto& [bytes, clave] : junta.cuadros) {
-        if (!empezo && !clave) continue; // el loop arranca en un cuadro clave
-        empezo = true;
-        CuadroGrabado cg;
-        cg.desde = static_cast<std::uint32_t>(g.datos.size());
-        cg.largo = static_cast<std::uint32_t>(bytes.size());
-        cg.clave = clave;
-        g.datos.insert(g.datos.end(), bytes.begin(), bytes.end());
-        p.cuadros.push_back(cg);
-    }
-    if (p.cuadros.size() < static_cast<std::size_t>(n) / 2) {
-        error = "el codificador " + formato.name + " dio " + std::to_string(p.cuadros.size()) + " de " + std::to_string(n) +
-                " cuadros para " + std::to_string(capa.alto) + "p";
+    p.entradaCada = cada;
+    // El tope de las entradas de otras fases (las de los PLI): `claveMax` cuadros promedio.
+    const double tope = claveMax > 0 ? claveMax * kbps * 1000.0 / 8 / capa.fps : 0;
+    const std::string donde = " (" + p.codec + " " + std::to_string(capa.alto) + "p)";
+    auto kbpsDe = [&](const std::vector<std::vector<std::uint8_t>>& loop) {
+        double bytes = 0;
+        for (const auto& c : loop) bytes += static_cast<double>(c.size());
+        return bytes * 8 / 1000 / (static_cast<double>(n) / capa.fps);
+    };
+    std::vector<std::uint8_t> entrada0;               // el clave de la fase 0
+    std::vector<std::vector<std::uint8_t>> loop;      // costura + P
+    std::vector<std::vector<std::uint8_t>> entradas;  // las de las otras fases
+    bool clave = false;
+    std::vector<std::uint8_t> b;
+    if (tipo == webrtc::kVideoCodecVP8) {
+        // libvpx: vuelta 1, el clave de entrada y los P (que no se guardan: dejan al
+        // codificador como queda al final de una vuelta). Vuelta 2: la costura (solo mira
+        // el golden = el clave de entrada) y los P contra ella: el loop de régimen.
+        std::unique_ptr<Vp8Lazo> enc;
+        auto vuelta = [&](int q, double& kb, std::string& err) -> bool {
+            enc = std::make_unique<Vp8Lazo>();
+            if (!enc->abrir(capa.ancho, capa.alto, capa.fps, kbps, 0, err) || !enc->cuantizador(q)) return false;
+            std::int64_t t = 0;
+            if (!enc->codificar(fuente[0], t++, TipoCuadro::Clave, entrada0, clave, err)) return false;
+            if (!clave) {
+                err = "libvpx no dio un clave al pedirlo" + donde;
+                return false;
+            }
+            for (int k = 1; k < n; ++k)
+                if (!enc->codificar(fuente[static_cast<std::size_t>(k)], t++, TipoCuadro::P, b, clave, err)) return false;
+            loop.clear();
+            for (int k = 0; k < n; ++k) {
+                if (!enc->codificar(fuente[static_cast<std::size_t>(k)], t++, k == 0 ? TipoCuadro::Costura : TipoCuadro::P, b,
+                                    clave, err))
+                    return false;
+                if (clave) {
+                    err = "libvpx metió un clave en el loop" + donde;
+                    return false;
+                }
+                loop.push_back(b);
+            }
+            kb = kbpsDe(loop);
+            return true;
+        };
+        if (qp < 0) qp = 30;
+        if (!buscarQp(qp, 4, 63, 10, kbps, vuelta, error)) return false;
+        // Las entradas de otras fases: claves sueltos (no tocan el loop), con el mismo
+        // cuantizador o el que haga falta para que entren en el tope.
+        int qe = qp;
+        for (int k = cada; k < n; k += cada) {
+            for (;; qe = std::min(63, qe + 4)) {
+                if (!enc->cuantizador(qe) ||
+                    !enc->codificar(fuente[static_cast<std::size_t>(k)], 1000 + k, TipoCuadro::Clave, b, clave, error))
+                    return false;
+                if (tope <= 0 || static_cast<double>(b.size()) <= tope || qe >= 63) break;
+            }
+            entradas.push_back(b);
+        }
+    } else if (tipo == webrtc::kVideoCodecH264) {
+#ifdef __APPLE__
+        // VideoToolbox a QP fijo: el IDR de entrada abre la sesión y los P salen de su
+        // reconstrucción; la costura es el P «todo salteado» que lo copia (H264Lazo.hpp).
+        h264::Normalizador nz;
+        std::vector<std::uint8_t> norm;
+        auto vuelta = [&](int q, double& kb, std::string& err) -> bool {
+            H264VT enc;
+            if (!enc.abrir(capa.ancho, capa.alto, capa.fps, err)) return false;
+            nz = h264::Normalizador();
+            if (!enc.codificar(fuente[0], 0, true, q, b, clave, err)) return false;
+            if (!clave) {
+                err = "VideoToolbox no dio un IDR al pedirlo" + donde;
+                return false;
+            }
+            if (!nz.normalizar(b.data(), b.size(), h264::Rol::Entrada, 0, entrada0, err)) {
+                err += donde;
+                return false;
+            }
+            loop.assign(1, nz.costura());
+            for (int k = 1; k < n; ++k) {
+                if (!enc.codificar(fuente[static_cast<std::size_t>(k)], k, false, q, b, clave, err)) return false;
+                if (clave) {
+                    err = "VideoToolbox metió un IDR en el loop (cuadro " + std::to_string(k) + ")" + donde;
+                    return false;
+                }
+                if (!nz.normalizar(b.data(), b.size(), h264::Rol::P, 0, norm, err)) {
+                    err += donde;
+                    return false;
+                }
+                loop.push_back(norm);
+            }
+            kb = kbpsDe(loop);
+            return true;
+        };
+        if (qp < 0) qp = 30;
+        if (!buscarQp(qp, 12, 51, 6, kbps, vuelta, error)) return false;
+        // Las entradas de otras fases: cada una abre su propia sesión (un IDR a mitad de
+        // sesión arrastra el estado del control de tasa), con el QP del loop o el que
+        // haga falta para entrar en el tope. El PPS tiene que ser el mismo (lo mira nz).
+        int qe = qp;
+        for (int k = cada, id = 1; k < n; k += cada, ++id) {
+            for (;; qe = std::min(51, qe + 3)) {
+                H264VT una;
+                if (!una.abrir(capa.ancho, capa.alto, capa.fps, error) ||
+                    !una.codificar(fuente[static_cast<std::size_t>(k)], 0, true, qe, b, clave, error))
+                    return false;
+                if (tope <= 0 || static_cast<double>(b.size()) <= tope || qe >= 51) break;
+            }
+            if (!clave || !nz.normalizar(b.data(), b.size(), h264::Rol::EntradaFase, id, norm, error)) {
+                if (error.empty()) error = "VideoToolbox no dio un IDR al pedirlo";
+                error += donde;
+                return false;
+            }
+            entradas.push_back(norm);
+        }
+#else
+        error = "H.264 se graba solo en macOS (VideoToolbox)";
+        return false;
+#endif
+    } else {
+        error = "no se graba " + formato.name;
         return false;
     }
+    p.entradas.push_back(agregar(g, entrada0, true));
+    for (const auto& e : entradas) p.entradas.push_back(agregar(g, e, true));
+    for (const auto& c : loop) p.cuadros.push_back(agregar(g, c, false));
+    p.qp = qp;
     g.pistas.push_back(std::move(p));
     return true;
 }
 
-/// Agrega a `tabla` los paquetes Opus de `segundos` de lo que da `pcm` (10 ms por llamada).
-template <typename F>
-void codificarAudio(webrtc::AudioEncoder& enc, double segundos, F pcm, Grabacion& g, std::vector<CuadroGrabado>& tabla) {
-    std::int16_t b[GeneradorAudio::kMuestras10ms];
+/// El retardo de Opus a 48 kHz (2,5 ms de anticipación + 4 ms de compensación): lo que
+/// entra en la muestra t sale decodificado en la t + 312.
+constexpr int kRetardoOpus = 312;
+
+/// Codifica el loop `pcm` (periódico, de `pcm.size()` muestras) en paquetes de régimen:
+/// dos vueltas seguidas y se guarda la segunda (el codificador arranca cada vuelta con el
+/// estado del final de la anterior, como en el aire). La entrada va adelantada el retardo
+/// de Opus: lo decodificado del paquete k es el loop desde la muestra k·20 ms, y la vuelta
+/// del audio cae justo con la del video.
+bool codificarLoop(webrtc::AudioEncoder& enc, const std::vector<std::int16_t>& pcm, int retardo, Grabacion& g,
+                   std::vector<CuadroGrabado>& tabla, std::string& error) {
+    constexpr int k10 = GeneradorAudio::kMuestras10ms;
+    const std::size_t n = pcm.size();
+    std::int16_t b[k10];
     rtc::Buffer paquete;
     std::uint32_t ts = 0;
-    const int bloques = static_cast<int>(std::lround(segundos * 100));
-    for (int i = 0; i < bloques; ++i) {
-        pcm(b);
-        paquete.Clear();
-        enc.Encode(ts, rtc::ArrayView<const int16_t>(b, GeneradorAudio::kMuestras10ms), &paquete);
-        ts += GeneradorAudio::kMuestras10ms;
-        if (paquete.size() == 0) continue;
-        CuadroGrabado c;
-        c.desde = static_cast<std::uint32_t>(g.datos.size());
-        c.largo = static_cast<std::uint32_t>(paquete.size());
-        g.datos.insert(g.datos.end(), paquete.data(), paquete.data() + paquete.size());
-        tabla.push_back(c);
+    std::vector<std::vector<std::uint8_t>> segunda;
+    for (int vuelta = 0; vuelta < 2; ++vuelta)
+        for (std::size_t bloque = 0; bloque < n / k10; ++bloque) {
+            for (int s = 0; s < k10; ++s)
+                b[s] = pcm[(bloque * k10 + static_cast<std::size_t>(s) + static_cast<std::size_t>(retardo) + n) % n];
+            paquete.Clear();
+            enc.Encode(ts, rtc::ArrayView<const int16_t>(b, k10), &paquete);
+            ts += k10;
+            if (vuelta == 1 && paquete.size() > 0) segunda.emplace_back(paquete.data(), paquete.data() + paquete.size());
+        }
+    const std::size_t esperados = n / (static_cast<std::size_t>(g.audioMs) * GeneradorAudio::kTasa / 1000);
+    if (segunda.size() != esperados) {
+        error = "Opus dio " + std::to_string(segunda.size()) + " paquetes por vuelta (se esperaban " + std::to_string(esperados) + ")";
+        return false;
     }
+    for (const auto& p : segunda) tabla.push_back(agregar(g, p, false));
+    return true;
+}
+
+/// Decodifica dos vueltas de `tabla` y busca el pitido en la segunda: la muestra (desde
+/// el comienzo del paquete 0) donde mejor encaja. −1 si no hay decodificador.
+int dondeEstaElPitido(const Grabacion& g, const std::vector<CuadroGrabado>& tabla) {
+    int err = 0;
+    OpusDecoder* dec = opus_decoder_create(GeneradorAudio::kTasa, 1, &err);
+    if (!dec || err != OPUS_OK) return -1;
+    std::vector<std::int16_t> pcm;
+    std::vector<opus_int16> b(5760);
+    for (int vuelta = 0; vuelta < 2; ++vuelta)
+        for (const auto& c : tabla) {
+            const int m = opus_decode(dec, g.bytes(c), static_cast<opus_int32>(c.largo), b.data(), 5760, 0);
+            if (m > 0) pcm.insert(pcm.end(), b.begin(), b.begin() + m);
+        }
+    opus_decoder_destroy(dec);
+    const std::int64_t vuelta = static_cast<std::int64_t>(pcm.size() / 2);
+    const std::int64_t largo = static_cast<std::int64_t>(GeneradorAudio::kTasa) * GeneradorAudio::kPitidoMs / 1000;
+    // Filtro adaptado en cuadratura (seno y coseno con la envolvente del pitido): no
+    // depende de la fase, así que no confunde un período del tono con otro.
+    constexpr double kPi = 3.14159265358979323846;
+    std::vector<double> s(static_cast<std::size_t>(largo)), c(static_cast<std::size_t>(largo));
+    for (std::int64_t k = 0; k < largo; ++k) {
+        const double w = 2 * kPi * GeneradorAudio::kPitidoHz * static_cast<double>(k) / GeneradorAudio::kTasa;
+        s[static_cast<std::size_t>(k)] = GeneradorAudio::pitidoEnvolvente(k) * std::sin(w);
+        c[static_cast<std::size_t>(k)] = GeneradorAudio::pitidoEnvolvente(k) * std::cos(w);
+    }
+    std::int64_t mejor = 0;
+    double max = -1;
+    for (std::int64_t d = -2400; d <= 2400; ++d) {
+        double a = 0, b = 0;
+        for (std::int64_t k = 0; k < largo; ++k) {
+            const double x = pcm[static_cast<std::size_t>(vuelta + d + k)];
+            a += s[static_cast<std::size_t>(k)] * x;
+            b += c[static_cast<std::size_t>(k)] * x;
+        }
+        if (a * a + b * b > max) {
+            max = a * a + b * b;
+            mejor = d;
+        }
+    }
+    return static_cast<int>(mejor);
 }
 
 bool grabarAudio(Grabacion& g, std::string& error) {
     auto fab = webrtc::CreateBuiltinAudioEncoderFactory();
     const webrtc::SdpAudioFormat formato("opus", 48000, 2, {{"minptime", "10"}, {"useinbandfec", "1"}});
     auto enc = fab->MakeAudioEncoder(111, formato, absl::nullopt);
-    auto encSilencio = fab->MakeAudioEncoder(111, formato, absl::nullopt);
-    if (!enc || !encSilencio) {
+    if (!enc) {
         error = "no hay codificador Opus";
         return false;
     }
-    enc->OnReceivedTargetAudioBitrate(g.audioKbps * 1000);
-    encSilencio->OnReceivedTargetAudioBitrate(g.audioKbps * 1000);
-    // La voz (GeneradorAudio): un ciclo de cuatro frases con sus respiros, 10,6 s.
-    GeneradorAudio voz;
-    codificarAudio(*enc, 10.6, [&](std::int16_t* b) { voz.siguiente(b); }, g, g.audio);
-    // El silencio: medio segundo de ceros y se queda con los últimos paquetes (asentados).
-    std::vector<CuadroGrabado> silencio;
-    codificarAudio(*encSilencio, 0.5, [](std::int16_t* b) { std::fill(b, b + GeneradorAudio::kMuestras10ms, 0); }, g, silencio);
-    if (silencio.size() > 5) silencio.erase(silencio.begin(), silencio.end() - 5);
-    g.silencio = silencio;
     g.audioMs = static_cast<int>(enc->Num10MsFramesInNextPacket() * 10);
-    std::printf("  opus %d ms %d kbps: %zu paquetes de voz, %zu de silencio\n", g.audioMs, g.audioKbps, g.audio.size(),
-                g.silencio.size());
+    // El audio dura EXACTAMENTE lo que el loop de video (la guía de los «ladrillos»: un
+    // audio más corto o más largo que el video corre la sincronía en cada vuelta).
+    const std::size_t n = static_cast<std::size_t>(std::llround(g.largoS * GeneradorAudio::kTasa));
+    if (n % (static_cast<std::size_t>(g.audioMs) * GeneradorAudio::kTasa / 1000) != 0) {
+        error = "el loop no es un múltiplo de " + std::to_string(g.audioMs) + " ms (--largo-grabado)";
+        return false;
+    }
+    std::vector<std::int16_t> pcm(n);
+    GeneradorAudio voz;
+    voz.periodico(static_cast<std::int64_t>(n), g.sincronia);
+    for (std::size_t i = 0; i < n; i += GeneradorAudio::kMuestras10ms) voz.siguiente(&pcm[i]);
+    // Con sincronía, el pitido decodificado tiene que caer en la muestra 0 del paquete 0:
+    // el retardo de Opus no es siempre el mismo (con poco contenido va en SILK, ~2 ms más),
+    // así que se mide decodificando y se codifica de nuevo corrido lo que falte.
+    auto codificar = [&](const webrtc::SdpAudioFormat& fmt, const std::vector<std::int16_t>& x,
+                         std::vector<CuadroGrabado>& tabla, int& pitido) {
+        int retardo = kRetardoOpus;
+        for (int intento = 0;; ++intento) {
+            auto e = fab->MakeAudioEncoder(111, fmt, absl::nullopt);
+            e->OnReceivedTargetAudioBitrate(g.audioKbps * 1000);
+            const std::size_t bytesAntes = g.datos.size();
+            tabla.clear();
+            if (!codificarLoop(*e, x, retardo, g, tabla, error)) return false;
+            pitido = g.sincronia ? dondeEstaElPitido(g, tabla) : 0;
+            if (pitido == 0 || pitido < -2400 || intento >= 2) return true;
+            g.datos.resize(bytesAntes);
+            retardo += pitido;
+        }
+    };
+    int pitidoVoz = 0, pitidoSilencio = 0;
+    if (!codificar(formato, pcm, g.audio, pitidoVoz)) return false;
+    // El silencio (cuando el invitado calla): del mismo largo, con el pitido si hay sincronía.
+    for (std::size_t i = 0; i < n; ++i)
+        pcm[i] = static_cast<std::int16_t>(std::lround((g.sincronia ? GeneradorAudio::pitido(static_cast<std::int64_t>(i)) : 0.0) * 32767));
+    if (!codificar(formato, pcm, g.silencio, pitidoSilencio)) return false;
+    std::printf("  opus %d ms %d kbps: %zu paquetes de voz y %zu de silencio (%.2f s, lo mismo que el video)\n", g.audioMs,
+                g.audioKbps, g.audio.size(), g.silencio.size(), static_cast<double>(n) / GeneradorAudio::kTasa);
+    if (g.sincronia)
+        std::printf("  sincronía: el pitido decodificado empieza en la muestra %d (voz) y %d (silencio) del paquete 0 "
+                    "(0 = justo con el destello)\n",
+                    pitidoVoz, pitidoSilencio);
     return !g.audio.empty();
 }
-
 bool contiene(const std::vector<std::string>& v, const std::string& x) {
     for (const auto& e : v)
         if (mayus(e) == mayus(x)) return true;
@@ -260,13 +531,17 @@ bool grabar(const Opciones& o, std::string& error) {
     auto fab = codificadoresDeVideo();
     const auto formatos = fab->GetSupportedFormats();
     Grabacion g;
-    g.claveCadaS = o.claveCadaS;
+    g.entradaCadaS = o.entradaCadaS;
     g.largoS = o.largoGrabadoS;
     g.numeros = std::max(0, o.numeros);
     g.rotulo = o.rotuloCapa;
-    std::printf("hinchada: grabando %s (un cuadro clave cada %.1f s, %.0f s en loop, %d invitados con su número, %s)\n",
-                ruta.c_str(), g.claveCadaS, g.largoS, g.numeros,
-                g.rotulo ? "cada capa con su definición en el centro" : "sin rótulo de la capa");
+    g.sincronia = o.sincronia;
+    g.claveMax = o.claveMax;
+    std::printf("hinchada: grabando %s (loop de %.1f s sin cuadros clave adentro, entradas cada %.2f s, clave de hasta "
+                "%.1f cuadros promedio, %d invitados con su número, %s%s)\n",
+                ruta.c_str(), g.largoS, g.entradaCadaS, g.claveMax, g.numeros,
+                g.rotulo ? "cada capa con su definición en el centro" : "sin rótulo de la capa",
+                g.sincronia ? ", destello y pitido de sincronía" : "");
     for (const std::string& codec : o.codecsGrabar) {
         const auto f = formatoPara(formatos, codec);
         if (!f) {
@@ -277,29 +552,31 @@ bool grabar(const Opciones& o, std::string& error) {
         for (const CapaAGrabar& capa : capasPorDefecto())
             for (std::size_t t = 0; t < capa.kbps.size(); ++t) {
                 const int kbps = capa.kbps[t];
-                // VideoToolbox se queda corto con el patrón (da ~60 % de lo pedido): se le
-                // pide más hasta que lo que sale se acerque a la tasa de la capa.
-                int pedido = kbps;
-                for (int intento = 0;; ++intento) {
-                    const std::size_t bytesAntes = g.datos.size();
-                    if (!grabarPista(*fab, *f, capa, kbps, pedido, -1, g.claveCadaS, g.largoS, g, error)) return false;
-                    const double reales = g.pistas.back().kbpsReales();
-                    if (intento >= 3 || reales >= kbps * 0.85 || pedido >= kbps * 4) break;
-                    g.pistas.pop_back();
-                    g.datos.resize(bytesAntes);
-                    pedido = std::min(kbps * 4, static_cast<int>(pedido * kbps / std::max(1.0, reales) * 1.05));
-                }
+                // A calidad constante: el QP que da la tasa (lo busca grabarPista).
+                int qp = -1;
+                if (!grabarPista(*f, capa, kbps, -1, g.claveMax, qp, g, error)) return false;
                 const PistaGrabada& p = g.pistas.back();
-                std::printf("  %-4s %4dx%-4d %2d cps %5d kbps: %zu cuadros, %.0f kbps reales", p.codec.c_str(), p.ancho, p.alto,
-                            p.fps, p.kbps, p.cuadros.size(), p.kbpsReales());
+                double maxLoop = 0;
+                for (std::size_t k = 1; k < p.cuadros.size(); ++k) maxLoop = std::max(maxLoop, static_cast<double>(p.cuadros[k].largo));
+                double maxOtras = 0;
+                for (std::size_t k = 1; k < p.entradas.size(); ++k)
+                    maxOtras = std::max(maxOtras, static_cast<double>(p.entradas[k].largo));
+                std::printf("  %-4s %4dx%-4d %2d cps %5d kbps: QP %2d, %.0f kbps reales; en veces el cuadro promedio: costura "
+                            "%.1f, el mayor del loop %.1f, entrada %.1f, las de PLI hasta %.1f",
+                            p.codec.c_str(), p.ancho, p.alto, p.fps, p.kbps, p.qp, p.kbpsReales(),
+                            p.cuadros[0].largo / p.promedioBytes(), maxLoop / p.promedioBytes(),
+                            p.entradas[0].largo / p.promedioBytes(), maxOtras / p.promedioBytes());
                 // La tasa principal de la capa, además, con el número de cada invitado.
                 if (conNumeros && static_cast<int>(t) < capa.conNumero) {
                     std::fflush(stdout);
-                    for (int numero = 1; numero <= g.numeros; ++numero)
-                        if (!grabarPista(*fab, *f, capa, kbps, pedido, numero, g.claveCadaS, g.largoS, g, error)) return false;
+                    for (int numero = 1; numero <= g.numeros; ++numero) {
+                        int qn = qp;
+                        if (!grabarPista(*f, capa, kbps, numero, g.claveMax, qn, g, error)) return false;
+                    }
                     std::printf(" (+%d con número)", g.numeros);
                 }
                 std::printf("\n");
+                std::fflush(stdout);
             }
     }
     if (g.pistas.empty()) {
@@ -318,7 +595,8 @@ bool grabar(const Opciones& o, std::string& error) {
 
 struct Reproductor::Impl {
     Grabacion g; ///< sin los bytes (`datos` se suelta al cargar: están en los búferes)
-    std::vector<std::vector<rtc::scoped_refptr<webrtc::EncodedImageBuffer>>> bufs; ///< por pista, por cuadro
+    std::vector<std::vector<rtc::scoped_refptr<webrtc::EncodedImageBuffer>>> bufs;         ///< por pista, el loop
+    std::vector<std::vector<rtc::scoped_refptr<webrtc::EncodedImageBuffer>>> bufsEntradas; ///< por pista, las entradas
     std::vector<std::vector<std::uint8_t>> voz, silencio; ///< paquetes Opus
     std::vector<webrtc::SdpVideoFormat> formatos;
 
@@ -326,6 +604,14 @@ struct Reproductor::Impl {
 };
 
 namespace {
+
+/// La fase del loop (0..n−1) que le toca al instante `us` (reloj de libwebrtc, el mismo
+/// en todos los procesos): el cuadro 0 en los múltiplos del largo del loop.
+std::size_t faseDelReloj(std::int64_t us, int fps, std::size_t n) {
+    if (n == 0 || fps <= 0) return 0;
+    const std::int64_t cuadro = (us * fps + 500000) / 1000000;
+    return static_cast<std::size_t>(cuadro % static_cast<std::int64_t>(n));
+}
 
 /// El «codificador» de paso de cada participante. Ver Grabado.hpp.
 class CodificadorGrabado : public webrtc::VideoEncoder {
@@ -352,17 +638,24 @@ class CodificadorGrabado : public webrtc::VideoEncoder {
             c.activaCodec = !hayStream || ss.active;
             const PistaGrabada* p = r_->g.elegir(formato_.name, c.alto, c.fps, c.maxKbps > 0 ? c.maxKbps : 1 << 30);
             if (!p) return WEBRTC_VIDEO_CODEC_ERROR;
+            // El ritmo de la capa es el de lo grabado (si la fuente da para tanto): el loop
+            // avanza un cuadro por cuadro entregado y va en fase con el reloj.
+            c.fps = std::clamp(p->fps, 1, fuenteFps_);
             c.tasas = r_->g.tasas(*p);
             c.comun = p;
             c.pista = p;
             // Si ya había una capa igual (otra InitEncode por un cambio de parámetros), sigue
-            // donde iba, con lo que mandaba (el cambio de tasa espera su cuadro clave).
+            // donde iba, con lo que mandaba (el cambio de tasa espera una entrada).
             if (i < static_cast<int>(capas_.size()) && capas_[i].pista && capas_[i].pista->alto == p->alto &&
                 capas_[i].pista->fps == p->fps) {
-                c.pista = capas_[i].pista;
-                c.pos = capas_[i].pos;
-                c.estuvoActiva = capas_[i].estuvoActiva;
-                c.ultimoUs = capas_[i].ultimoUs;
+                const Capa& v = capas_[i];
+                c.pista = v.pista;
+                c.pos = v.pos;
+                c.estuvoActiva = v.estuvoActiva;
+                c.ultimoUs = v.ultimoUs;
+                c.largoValido = v.largoValido;
+                c.frameNum = v.frameNum;
+                c.pendiente = v.pendiente;
             }
             nuevas.push_back(c);
         }
@@ -388,6 +681,7 @@ class CodificadorGrabado : public webrtc::VideoEncoder {
         if (numero_ < 0 && r_->g.numeros > 0)
             if (const CuadroVacio* v = CuadroVacio::de(f); v && v->numero() > 0) numero_ = (v->numero() - 1) % r_->g.numeros + 1;
         const std::int64_t ahoraMs = rtc::TimeMillis();
+        const std::int64_t tUs = f.timestamp_us() > 0 ? f.timestamp_us() : rtc::TimeMicros();
         for (std::size_t i = 0; i < capas_.size(); ++i) {
             Capa& c = capas_[i];
             const bool pideClave = tipos && i < tipos->size() && (*tipos)[i] == webrtc::VideoFrameType::kVideoFrameKey;
@@ -404,24 +698,59 @@ class CodificadorGrabado : public webrtc::VideoEncoder {
             elegirTasa(i, c, ahoraMs);
             // Lo que hay que mandar: la tasa elegida, con el número del invitado si se grabó.
             const PistaGrabada* objetivo = conNumero(c.comun);
-            if (pideClave || !c.estuvoActiva) {
-                // Un pedido del servidor (PLI/FIR) o una capa que se prende: hace falta un
-                // cuadro clave YA: se salta al próximo del archivo (el único lugar donde se
-                // salta contenido; se cuenta). Ahí entra también lo que esperaba su clave.
-                c.pista = objetivo;
-                c.pos = std::min(c.pos, c.pista->cuadros.size() - 1);
-                if (!c.pista->cuadros[c.pos].clave) {
-                    c.pos = c.pista->proximaClave(c.pos);
-                    g_saltos.fetch_add(1, std::memory_order_relaxed);
-                }
-                c.ultimoUs = -1; // después de un salto el intervalo no cuenta para el ritmo
-            } else if (objetivo != c.pista && c.pos < objetivo->cuadros.size() && objetivo->cuadros[c.pos].clave) {
-                // Otra tasa (o la variante con número): entra en su cuadro clave, en el mismo
-                // lugar del loop (los clave caen en los mismos cuadros): sin saltar nada.
-                c.pista = objetivo;
+            const std::size_t n = objetivo->cuadros.size();
+            // La fase del loop la da el reloj (el mismo en todos los procesos de la máquina):
+            // el cuadro 0 (el destello) sale en los múltiplos del largo del loop, y el audio
+            // usa el mismo reloj (el pitido cae con el destello). Ver README: Sincronía.
+            const std::size_t fase = faseDelReloj(tUs, objetivo->fps, n);
+            if (pideClave || !c.estuvoActiva) c.pendiente = true;
+            if (c.estuvoActiva && n == c.pista->cuadros.size()) {
+                // Corrido del reloj (cuadros que libwebrtc no le pasó, una fuente atrasada):
+                // se vuelve a poner en fase en la próxima entrada.
+                std::int64_t d = static_cast<std::int64_t>(c.pos) - static_cast<std::int64_t>(fase);
+                const std::int64_t nn = static_cast<std::int64_t>(n);
+                d = ((d % nn) + nn + nn / 2) % nn - nn / 2;
+                if (std::abs(d) >= 2 && objetivo->fps <= fuenteFps_) c.pendiente = true;
             }
-            c.estuvoActiva = true;
-            entregar(i, c, f);
+            if (c.pendiente || objetivo != c.pista) {
+                // Una entrada: la de esta fase del reloj o la del cuadro anterior (las capas
+                // a menos cps que la fuente caen corridas medio cuadro).
+                std::size_t faseE = fase;
+                int e = objetivo->entradaEn(fase);
+                if (e < 0) {
+                    faseE = (fase + n - 1) % n;
+                    e = objetivo->entradaEn(faseE);
+                }
+                if (e >= 0) {
+                    c.pista = objetivo;
+                    c.pos = faseE;
+                    c.pendiente = false;
+                    c.estuvoActiva = true;
+                    c.largoValido = e == 0;
+                    c.frameNum = 0;
+                    c.ultimoUs = -1; // después de una entrada el intervalo no cuenta para el ritmo
+                    g_saltos.fetch_add(1, std::memory_order_relaxed);
+                    entregar(i, c, f, r_->bufsEntradas[r_->indice(c.pista)][static_cast<std::size_t>(e)], true);
+                    c.pos = (c.pos + 1) % n;
+                    continue;
+                }
+                // Sin nada que mostrar todavía: espera su entrada (a lo sumo --clave-cada).
+                // Si ya mandaba, sigue con lo suyo mientras tanto (los demás que lo miran
+                // no necesitan el clave).
+                if (!c.estuvoActiva) continue;
+            }
+            const std::size_t idx = r_->indice(c.pista);
+            if (c.pos == 0 && !c.largoValido) {
+                // La costura copia el clave de entrada de la fase 0; si se entró por otra
+                // fase, ese no está: va el clave de entrada en su lugar (una vez).
+                c.largoValido = true;
+                c.frameNum = 0;
+                g_saltos.fetch_add(1, std::memory_order_relaxed);
+                entregar(i, c, f, r_->bufsEntradas[idx][0], true);
+            } else {
+                c.frameNum = (c.frameNum + 1) % 16;
+                entregar(i, c, f, r_->bufs[idx][c.pos], false);
+            }
             c.pos = (c.pos + 1) % c.pista->cuadros.size();
         }
         return WEBRTC_VIDEO_CODEC_OK;
@@ -448,7 +777,10 @@ class CodificadorGrabado : public webrtc::VideoEncoder {
         const PistaGrabada* comun = nullptr; ///< la tasa elegida (sin número)
         const PistaGrabada* pista = nullptr; ///< la que se está mandando
         std::vector<const PistaGrabada*> tasas;
-        std::size_t pos = 0;
+        std::size_t pos = 0;     ///< el cuadro del loop que sigue
+        bool pendiente = false;  ///< hace falta una entrada (PLI/FIR, capa que se prende, fuera de fase)
+        bool largoValido = false; ///< el decodificador tiene el clave de la fase 0 (la costura lo copia)
+        int frameNum = 0;        ///< H.264: el frame_num del último cuadro (0 en el IDR)
         std::int64_t ultimoCambioMs = 0;
         std::int64_t ultimoUs = -1; ///< la última entrega (para el ritmo)
     };
@@ -483,7 +815,8 @@ class CodificadorGrabado : public webrtc::VideoEncoder {
         g_cambios.fetch_add(1, std::memory_order_relaxed);
     }
 
-    void entregar(std::size_t i, Capa& c, const webrtc::VideoFrame& f) {
+    void entregar(std::size_t i, Capa& c, const webrtc::VideoFrame& f, const rtc::scoped_refptr<webrtc::EncodedImageBuffer>& buf,
+                  bool clave) {
         // El ritmo: en las capas a fps completo, cuánto se aparta el intervalo del período.
         const std::int64_t us = rtc::TimeMicros();
         if (c.fps == fuenteFps_ && c.ultimoUs >= 0) {
@@ -491,14 +824,21 @@ class CodificadorGrabado : public webrtc::VideoEncoder {
             g_ritmo[std::min<std::size_t>(500, static_cast<std::size_t>(std::lround(desvio)))].fetch_add(1, std::memory_order_relaxed);
         }
         c.ultimoUs = us;
-        const CuadroGrabado& cg = c.pista->cuadros[c.pos];
         webrtc::EncodedImage img;
-        img.SetEncodedData(r_->bufs[r_->indice(c.pista)][c.pos]);
+        if (tipo_ == webrtc::kVideoCodecH264 && !clave) {
+            // El frame_num corrido desde el último IDR (un byte; ver H264Lazo.hpp). Los
+            // búferes son de todos: se manda una copia.
+            auto copia = webrtc::EncodedImageBuffer::Create(buf->data(), buf->size());
+            h264::ponerFrameNum(copia->data(), copia->size(), c.frameNum);
+            img.SetEncodedData(copia);
+        } else {
+            img.SetEncodedData(buf);
+        }
         img._encodedWidth = static_cast<uint32_t>(c.pista->ancho);
         img._encodedHeight = static_cast<uint32_t>(c.pista->alto);
         img.SetRtpTimestamp(f.timestamp());
         img.capture_time_ms_ = f.render_time_ms();
-        img._frameType = cg.clave ? webrtc::VideoFrameType::kVideoFrameKey : webrtc::VideoFrameType::kVideoFrameDelta;
+        img._frameType = clave ? webrtc::VideoFrameType::kVideoFrameKey : webrtc::VideoFrameType::kVideoFrameDelta;
         img.qp_ = 30;
         if (simulcast_) img.SetSimulcastIndex(static_cast<int>(i));
         webrtc::CodecSpecificInfo info;
@@ -513,7 +853,7 @@ class CodificadorGrabado : public webrtc::VideoEncoder {
             info.codecSpecific.H264.packetization_mode = webrtc::H264PacketizationMode::NonInterleaved;
             info.codecSpecific.H264.temporal_idx = webrtc::kNoTemporalIdx;
             info.codecSpecific.H264.base_layer_sync = false;
-            info.codecSpecific.H264.idr_frame = cg.clave;
+            info.codecSpecific.H264.idr_frame = clave;
         }
         cb_->OnEncodedImage(img, &info);
     }
@@ -566,6 +906,9 @@ std::string motivoParaRegrabar(const Grabacion& g, const Opciones& o) {
     if (g.rotulo != o.rotuloCapa)
         return g.rotulo ? "está grabado con el rótulo de la capa (y se pidió --rotulo-capa no)"
                         : "está grabado sin el rótulo de la capa";
+    if (g.sincronia != o.sincronia)
+        return g.sincronia ? "está grabado con destello y pitido (y se pidió --sincronia no)"
+                           : "está grabado sin destello ni pitido (--sincronia si)";
     return {};
 }
 
@@ -611,6 +954,9 @@ std::shared_ptr<Reproductor> Reproductor::abrir(const Opciones& o, std::string& 
         bs.reserve(p.cuadros.size());
         for (const auto& c : p.cuadros) bs.push_back(webrtc::EncodedImageBuffer::Create(d.g.bytes(c), c.largo));
         d.bufs.push_back(std::move(bs));
+        std::vector<rtc::scoped_refptr<webrtc::EncodedImageBuffer>> es;
+        for (const auto& c : p.entradas) es.push_back(webrtc::EncodedImageBuffer::Create(d.g.bytes(c), c.largo));
+        d.bufsEntradas.push_back(std::move(es));
     }
     for (const auto& c : d.g.audio) d.voz.emplace_back(d.g.bytes(c), d.g.bytes(c) + c.largo);
     for (const auto& c : d.g.silencio) d.silencio.emplace_back(d.g.bytes(c), d.g.bytes(c) + c.largo);
@@ -648,9 +994,16 @@ rtc::scoped_refptr<webrtc::AudioEncoderFactory> Reproductor::fabricaAudio() {
     std::shared_ptr<Impl> d = d_;
     return fabricaAudioDePaso([d](const webrtc::SdpAudioFormat&, int) -> PaqueteAudio {
         if (d->voz.empty()) return {};
-        return [d](std::int64_t bloque, std::size_t, bool callado, rtc::Buffer& out) {
+        return [d](std::int64_t bloque, std::size_t n10, bool callado, rtc::Buffer& out) {
+            // La fase del audio, del mismo reloj que la del video: el paquete que sale en el
+            // bloque `bloque` (de 20 ms) trae los 20 ms anteriores, o sea el paquete
+            // bloque − 1 del loop (voz y silencio duran lo mismo que el video). Con paquetes
+            // de 20 ms grabados, otro ptime negociado igual manda uno por bloque.
             const auto& lista = callado && !d->silencio.empty() ? d->silencio : d->voz;
-            const auto& p = lista[static_cast<std::size_t>(bloque) % lista.size()];
+            const std::int64_t ms = bloque * static_cast<std::int64_t>(10 * n10);
+            const std::int64_t k = ms / std::max(1, d->g.audioMs) - 1;
+            const std::int64_t n = static_cast<std::int64_t>(lista.size());
+            const auto& p = lista[static_cast<std::size_t>(((k % n) + n) % n)];
             out.AppendData(p.data(), p.size());
         };
     });

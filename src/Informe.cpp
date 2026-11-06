@@ -102,7 +102,7 @@ std::string Informe::consola(const Instantanea& s, int mostrar) {
                   static_cast<long long>(t.dynacast));
     o << b;
     if (t.saltosClave + t.cambiosTasa > 0 || t.ritmoP50Ms >= 0) {
-        o << "               grabado: saltos a cuadro clave " << t.saltosClave << ", cambios de tasa " << t.cambiosTasa;
+        o << "               grabado: claves de entrada " << t.saltosClave << ", cambios de tasa " << t.cambiosTasa;
         if (t.ritmoP50Ms >= 0)
             o << "; ritmo (desvío del período) p50 " << fmt("%.0f", t.ritmoP50Ms) << " p95 " << fmt("%.0f", t.ritmoP95Ms)
               << " máx " << fmt("%.0f", t.ritmoMaxMs) << " ms";

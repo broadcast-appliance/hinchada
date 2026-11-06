@@ -11,9 +11,19 @@
 //   «HINCHGRB» (8 bytes), versión (u32 LE), largo del índice (u32 LE), el índice en
 //   JSON (pistas con su codec, tamaño, fps, kbps, número y la tabla de cuadros:
 //   desplazamiento, largo y si es clave; el audio con la tabla de paquetes de voz y de
-//   silencio) y después los bytes. Cada pista empieza en un cuadro clave (el loop arranca
-//   ahí) y tiene uno cada `claveCadaS` segundos, en los mismos lugares en todas las pistas
-//   del mismo fps; el patrón es periódico: el loop no tiene salto.
+//   silencio) y después los bytes.
+//   Versión 4 (el loop sin cuadros clave adentro): cada pista tiene
+//     «cuadros»  el LOOP de régimen, n = largo × fps cuadros SIN ningún clave: el 0 es la
+//                costura (en H.264 un P «todo salteado» que copia el clave de entrada,
+//                guardado como referencia de largo plazo; en VP8 un P que solo mira el
+//                golden = el clave de entrada) y los demás, P contra el anterior.
+//     «entradas» cuadros clave de la fase 0, entrada_cada, 2·entrada_cada…: el de la fase 0
+//                es el de ENTRADA (con él arranca y, después de cualquier otra entrada,
+//                vuelve a ir en la costura); los otros responden un PLI/FIR o un cambio de
+//                tasa sin esperar la vuelta.
+//   El audio (voz y silencio) dura exactamente lo que el loop de video. Ver Grabado.cpp.
+//   «sincronia»: la marca blanca abajo a la derecha en el cuadro 0 y el pitido en la
+//   muestra 0 del loop (README: Sincronía).
 //   Rótulo (versión 3): cada pista lleva en el centro su definición en grande («720p») y
 //   abajo «1280x720 30fps 1700k» (RotuloCapa, Generadores.hpp); «rotulo» en el índice
 //   dice si se grabó así (--rotulo-capa no: sin rótulo).
@@ -41,15 +51,22 @@ struct PistaGrabada {
     std::map<std::string, std::string> sdp;  ///< parámetros del formato (H.264: profile-level-id…)
     int ancho = 0, alto = 0, fps = 0, kbps = 0; ///< kbps: la tasa pedida al codificador
     int numero = -1; ///< el número sobreimpreso (la variante de un invitado); −1: la común
-    std::vector<CuadroGrabado> cuadros;
-    /// El índice del primer cuadro clave en `desde` o después (dando la vuelta).
-    std::size_t proximaClave(std::size_t desde) const;
-    /// Los kbps que salieron de verdad (bytes / duración).
+    std::vector<CuadroGrabado> cuadros;  ///< el loop (sin claves; el 0 es la costura)
+    std::vector<CuadroGrabado> entradas; ///< claves de las fases 0, entradaCada, 2·entradaCada…
+    int entradaCada = 1;                 ///< cuadros de fase entre una entrada y la otra
+    int qp = -1;                         ///< el QP (H.264) o cuantizador (VP8) fijo del loop
+    /// La entrada de la fase `fase` (−1 si en esa fase no hay).
+    int entradaEn(std::size_t fase) const;
+    /// Los kbps que salieron de verdad (bytes del loop / duración; sin las entradas).
     double kbpsReales() const;
+    /// El cuadro promedio del loop, en bytes.
+    double promedioBytes() const;
 };
 
 struct Grabacion {
-    double claveCadaS = 2, largoS = 10;
+    double entradaCadaS = 0.5, largoS = 4;
+    bool sincronia = false;   ///< destello y pitido de sincronía en la fase 0
+    double claveMax = 0;      ///< con qué tope se grabaron los claves (veces el cuadro promedio; 0: sin tope)
     std::vector<PistaGrabada> pistas;
     int audioMs = 20, audioKbps = 48;              ///< Opus, mono, 48 kHz
     std::vector<CuadroGrabado> audio;              ///< un paquete Opus cada `audioMs` (la voz)
@@ -68,8 +85,8 @@ struct Grabacion {
     /// Las otras tasas de la misma capa que `p` (mismo codec, tamaño y fps), de mayor a menor
     /// (las comunes, sin número).
     std::vector<const PistaGrabada*> tasas(const PistaGrabada& p) const;
-    /// La variante de `comun` con el número `numero` (mismo codec, tamaño, fps y tasa; los
-    /// cuadros clave en los mismos lugares). nullptr si no se grabó.
+    /// La variante de `comun` con el número `numero` (mismo codec, tamaño, fps y tasa; las
+    /// entradas en las mismas fases). nullptr si no se grabó.
     const PistaGrabada* numerada(const PistaGrabada& comun, int numero) const;
     /// Los codecs que hay (sin repetir).
     std::vector<std::string> codecs() const;

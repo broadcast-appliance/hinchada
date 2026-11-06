@@ -131,7 +131,7 @@ struct Totales {
     double senalEntradaKbps = 0, senalSalidaKbps = 0;
     double unionMsSuma = 0;
     std::int64_t unionN = 0;
-    std::int64_t saltosClave = 0;  ///< modo grabado: saltos al próximo cuadro clave (PLI/FIR, capa que se prende)
+    std::int64_t saltosClave = 0;  ///< modo grabado: claves de entrada mandados (PLI/FIR, capa que se prende, cambio de tasa, fuera de fase, la costura tras otra entrada)
     std::int64_t cambiosTasa = 0;  ///< modo grabado: cambios de tasa grabada por la red
     /// Modo grabado: cuánto se aparta el intervalo entre cuadros entregados de su período
     /// (ms; −1 sin dato). Entre trabajadores se toma el peor.

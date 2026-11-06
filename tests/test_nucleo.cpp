@@ -6,6 +6,7 @@
 #include "Credenciales.hpp"
 #include "Generadores.hpp"
 #include "Grabacion.hpp"
+#include "H264Lazo.hpp"
 #include "Informe.hpp"
 #include "Integrantes.hpp"
 #include "LiveKitProto.hpp"
@@ -386,11 +387,76 @@ static void locutores() {
     h.cuadro(0, d);
     CHEQUEAR(a.y == c.y && a.u == c.u);
     CHEQUEAR(a.y != d.y);
+    // Velocidad constante: la caja y la textura avanzan lo mismo en cada par de cuadros,
+    // también en la costura (59 → 0); solo cambia el sentido en el rebote.
+    for (int n : {60, 80, 120}) {
+        GeneradorVideo v(1280, 720);
+        v.periodico(n);
+        const auto m0 = v.movimiento(0);
+        CHEQUEAR(m0.pasoCaja > 0);
+        for (int k = 0; k < n; ++k) {
+            const auto x = v.movimiento(k), y = v.movimiento(k + 1);
+            CHEQUEAR(std::abs(y.bx - x.bx) == m0.pasoCaja);
+            CHEQUEAR(y.dx != x.dx);
+        }
+        CHEQUEAR(v.movimiento(n).bx == m0.bx && v.movimiento(n).by == m0.by && v.movimiento(n).dx == m0.dx);
+    }
+    // La marca de sincronía: blanca solo en el cuadro 0 del loop.
+    GeneradorVideo s(640, 360);
+    s.periodico(60);
+    s.sincronia(true);
+    const auto caja = GeneradorVideo::marcaSincronia(640, 360);
+    auto medio = [&](const CuadroI420& q) {
+        long suma = 0;
+        for (int yy = caja.y; yy < caja.y + caja.h; ++yy)
+            for (int xx = caja.x; xx < caja.x + caja.w; ++xx) suma += q.y[static_cast<std::size_t>(yy) * 640 + xx];
+        return suma / (caja.w * caja.h);
+    };
+    s.cuadro(0, a);
+    s.cuadro(1, c);
+    s.cuadro(59, d);
+    CHEQUEAR(medio(a) == 235 && medio(c) == 16 && medio(d) == 16);
+    // El audio periódico: la vuelta repite exacto (sin el ruido, que es aleatorio: en el
+    // respiro del principio todo es cero salvo el pitido).
+    GeneradorAudio loop;
+    const std::int64_t largo = 4 * GeneradorAudio::kTasa;
+    loop.periodico(largo, true);
+    std::vector<std::int16_t> pcm(static_cast<std::size_t>(largo) * 2);
+    for (std::size_t i = 0; i < pcm.size(); i += GeneradorAudio::kMuestras10ms) loop.siguiente(&pcm[i]);
+    CHEQUEAR(pcm[60] != 0 && std::abs(pcm[60]) <= 32767 / 2 + 1); // el pitido, al principio
+    const std::size_t finPitido = GeneradorAudio::kTasa * GeneradorAudio::kPitidoMs / 1000;
+    CHEQUEAR(pcm[finPitido + 10] == 0 && pcm[static_cast<std::size_t>(largo) + finPitido + 10] == 0); // respiro
+    CHEQUEAR(pcm[static_cast<std::size_t>(largo) + 60] == pcm[60]);
+}
+
+static void h264Lazo() {
+    using namespace hinchada::h264;
+    // Escapar y desescapar: ida y vuelta, sin 00 00 0x en lo escapado.
+    const std::vector<std::uint8_t> crudo = {0x65, 0, 0, 0, 0, 0, 1, 0, 0, 3, 0, 0, 2, 7};
+    const auto esc = escapar(crudo);
+    CHEQUEAR(desescapar(esc.data(), esc.size()) == crudo);
+    for (std::size_t i = 0; i + 2 < esc.size(); ++i) CHEQUEAR(!(esc[i] == 0 && esc[i + 1] == 0 && esc[i + 2] <= 2));
+    // Un SPS/PPS de baseline como los de VideoToolbox (1280x720, POC tipo 0) y un IDR con un
+    // slice mínimo: normalizar y armar la costura.
+    const std::vector<std::uint8_t> au = {0, 0, 0, 1, 0x27, 0x42, 0x00, 0x1f, 0xab, 0x40, 0x28, 0x02, 0xdd, 0x37, 0x02, 0x02,
+                                          0x02, 0x02, 0, 0, 0, 1, 0x28, 0xce, 0x3c, 0x80};
+    Normalizador nz;
+    std::vector<std::uint8_t> out;
+    std::string err;
+    CHEQUEAR(!nz.normalizar(au.data(), au.size(), Rol::Entrada, 0, out, err)); // sin slice
+    CHEQUEAR(nz.macrobloques() == 80 * 45);
+    const auto cos = nz.costura();
+    CHEQUEAR(cos.size() > 6 && cos[4] == 0x21 && (cos[5] & 0xE0) == 0xE0);
+    std::vector<std::uint8_t> p = cos;
+    CHEQUEAR(ponerFrameNum(p.data(), p.size(), 13));
+    CHEQUEAR(((p[5] >> 1) & 15) == 13 && (p[5] & 0xE1) == (cos[5] & 0xE1));
+    std::vector<std::uint8_t> idr = {0, 0, 0, 1, 0x65, 0x88};
+    CHEQUEAR(!ponerFrameNum(idr.data(), idr.size(), 1)); // un IDR no se toca
 }
 
 static void grabacion() {
     Grabacion g;
-    g.claveCadaS = 1;
+    g.entradaCadaS = 1;
     g.largoS = 2;
     auto pista = [&](const char* codec, int ancho, int alto, int fps, int kbps) {
         PistaGrabada p;
@@ -399,13 +465,19 @@ static void grabacion() {
         p.alto = alto;
         p.fps = fps;
         p.kbps = kbps;
+        p.entradaCada = 2;
         for (int i = 0; i < 4; ++i) {
             CuadroGrabado c;
             c.desde = static_cast<std::uint32_t>(g.datos.size());
             c.largo = 3;
-            c.clave = i == 0 || i == 2;
             g.datos.insert(g.datos.end(), {1, 2, static_cast<std::uint8_t>(i)});
             p.cuadros.push_back(c);
+            if (i % 2 == 0) {
+                c.desde = static_cast<std::uint32_t>(g.datos.size());
+                c.clave = true;
+                g.datos.insert(g.datos.end(), {9, 9, static_cast<std::uint8_t>(i)});
+                p.entradas.push_back(c);
+            }
         }
         g.pistas.push_back(p);
     };
@@ -414,6 +486,7 @@ static void grabacion() {
     pista("VP8", 320, 180, 15, 150);
     pista("H264", 1280, 720, 30, 1500);
     g.rotulo = true;
+    g.sincronia = true;
     CuadroGrabado a;
     a.desde = 0;
     a.largo = 2;
@@ -426,9 +499,9 @@ static void grabacion() {
     Grabacion indice;
     CHEQUEAR(indice.cargar(ruta, err, /*soloIndice=*/true) && indice.datos.empty() && indice.pistas.size() == 4 && indice.rotulo);
     std::filesystem::remove(ruta);
-    CHEQUEAR(h.pistas.size() == 4 && h.audio.size() == 1 && h.datos == g.datos && h.rotulo);
-    CHEQUEAR(h.pistas[0].cuadros[2].clave && !h.pistas[0].cuadros[1].clave);
-    CHEQUEAR(h.pistas[0].proximaClave(1) == 2 && h.pistas[0].proximaClave(3) == 0);
+    CHEQUEAR(h.pistas.size() == 4 && h.audio.size() == 1 && h.datos == g.datos && h.rotulo && h.sincronia);
+    CHEQUEAR(h.pistas[0].entradas.size() == 2 && h.pistas[0].entradas[1].clave && !h.pistas[0].cuadros[1].clave);
+    CHEQUEAR(h.pistas[0].entradaEn(2) == 1 && h.pistas[0].entradaEn(0) == 0 && h.pistas[0].entradaEn(1) == -1);
     const PistaGrabada* p = h.elegir("vp8", 720, 30, 1700);
     CHEQUEAR(p && p->kbps == 1700);
     p = h.elegir("vp8", 720, 30, 1000); // no entra la de 1700: la de 800
@@ -586,6 +659,7 @@ int main() {
     credenciales();
     simulcast();
     grabacion();
+    h264Lazo();
     locutores();
     sistema();
     if (fallas == 0) std::printf("test_nucleo: todo bien\n");

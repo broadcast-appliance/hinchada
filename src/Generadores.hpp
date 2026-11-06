@@ -15,6 +15,7 @@
 // ============================================================================
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <fstream>
 #include <memory>
@@ -73,7 +74,26 @@ class GeneradorVideo {
     void cuadro(std::int64_t n, CuadroI420& c);
     /// Patrón que se repite cada `cuadros` sin salto (el loop del modo grabado): la
     /// cámara va y vuelve, la caja rebota y el color da la vuelta justo en ese largo.
+    /// Todo avanza un número ENTERO de píxeles por cuadro, siempre el mismo (también del
+    /// cuadro n−1 al 0): velocidad constante; con `cuadros` par, el rebote es simétrico.
     void periodico(int cuadros) { periodo_ = cuadros; }
+    /// La marca de sincronía (con periodico()): un cuadrado abajo a la derecha, negro, que
+    /// se pone blanco en el cuadro 0 del loop (el «destello»; ver marcaSincronia()).
+    void sincronia(bool s) { sincronia_ = s; }
+    struct Caja {
+        int x = 0, y = 0, w = 0, h = 0;
+    };
+    /// Dónde va la marca en un cuadro de ancho×alto: 1/8 del ancho y del alto, pegada a la
+    /// esquina de abajo a la derecha (coordenadas pares).
+    static Caja marcaSincronia(int ancho, int alto);
+    /// Lo que se mueve en el cuadro `n` del loop (con periodico()): el corrimiento de la
+    /// textura y la caja blanca. Público para los tests (velocidad constante).
+    struct Movimiento {
+        int dx = 0, dy = 0, bx = 0, by = 0, lado = 0, pasoCaja = 0;
+    };
+    Movimiento movimiento(std::int64_t n) const;
+    /// 0, 1, …, P/2, …, 1, 0: la distancia de k al múltiplo de `periodo` más cercano.
+    static int triangulo(std::int64_t k, int periodo);
     /// Un número grande arriba a la izquierda (el del invitado); −1: ninguno.
     void numero(int n) { numero_ = n; }
     /// El rótulo de la definición en el centro (RotuloCapa) con este detalle; vacío: sin rótulo.
@@ -83,7 +103,9 @@ class GeneradorVideo {
     RotuloCapa rotulo_;
     void patron(std::int64_t n, CuadroI420& c);
     void dibujarNumero(CuadroI420& c) const;
+    void dibujarMarca(CuadroI420& c, bool prendida) const;
     int periodo_ = 0, numero_ = -1;
+    bool sincronia_ = false;
     bool leerY4m(CuadroI420& c);
     int ancho_ = 0, alto_ = 0;
     std::vector<std::uint8_t> textura_; ///< ruido, del doble de tamaño
@@ -103,8 +125,24 @@ class GeneradorAudio {
     bool ok(std::string* error = nullptr) const;
     /// Los siguientes 10 ms (480 muestras mono).
     void siguiente(std::int16_t* out);
+    /// La voz sintética como loop de exactamente `muestras` (el largo del loop de video):
+    /// empieza con un respiro y las frases se acomodan para cerrar justo; las modulaciones
+    /// dan un número entero de vueltas. `pitido`: además, un pitido de kPitidoHz y
+    /// kPitidoMs al principio de cada vuelta (adentro del respiro), con rampas de 2 ms.
+    void periodico(std::int64_t muestras, bool pitido);
+    static constexpr double kPitidoHz = 1000;
+    static constexpr int kPitidoMs = 40;
+    static constexpr double kPitidoAmplitud = 0.5; ///< −6 dBFS de pico
+    /// El pitido en la muestra `muestra` desde el comienzo del loop (−1..1; 0 fuera de él).
+    static double pitido(std::int64_t muestra);
+    /// Su envolvente (la amplitud en esa muestra, sin el seno).
+    static double pitidoEnvolvente(std::int64_t muestra);
 
    private:
+    std::int64_t periodo_ = 0;
+    bool pitido_ = false;
+    std::vector<double> frases_; ///< con periodico(): respiro, frase, respiro, frase… (s)
+    double mod1_ = 0.6, mod2_ = 2.3; ///< Hz de la entonación
     std::vector<std::int16_t> wav_; ///< ya a 48 kHz mono
     std::size_t pos_ = 0;
     double fase1_ = 0, fase2_ = 0;

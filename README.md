@@ -224,7 +224,7 @@ sin color) no lo pisa. Prendido por omisión en los tres modos; `--rotulo-capa n
   VP8 en uno solo (con H.264 por VideoToolbox ya era uno por capa).
 - **Compartido**: lo estampa cada codificación de la Central (una por capa distinta, no por
   invitado).
-- **Grabado**: va adentro del `.hgr` (versión 3 del archivo): cada pista se graba con su
+- **Grabado**: va adentro del `.hgr` (desde la versión 3 del archivo): cada pista se graba con su
   rótulo. Un `grabado.hgr` de antes (versión 2, sin rótulo) se graba de nuevo solo, una vez,
   al arrancar (antes de repartir en procesos); también si se pide `--rotulo-capa no` y el
   archivo tiene el rótulo (o al revés). La ruta y el nombre del archivo no cambian.
@@ -248,39 +248,40 @@ al lado de codificar.
   la primera corrida lo graba sola, unos minutos): para LiveKit las tres del simulcast
   (q 320×180@20, h 640×360@20, f 1280×720@30), para el gateway la alta 720p30 (y sus topes de
   360p y 180p) y la baja 180p15, cada una en tres a cinco tasas (de 1,7 Mbps a 500 kbps la de
-  720p), en VP8 y H.264 (VideoToolbox, «constrained baseline» 42e01f; en Linux y Windows solo
-  VP8), con un cuadro clave por loop (`--clave-cada 4s`) en un loop de 4 s (`--largo-grabado`)
-  que empieza en uno. Una cámara de verdad no manda cuadros clave periódicos (solo cuando se
-  los piden): cada uno tarda en salir (pesa varias veces un cuadro común) y los de atrás
-  llegan juntos; con uno cada 2 s, la grilla de personas del gateway perdía ~1,5 % de los
-  cuadros de cada cara al ponerse al día (2026-11-02). El patrón es periódico (la cámara va y vuelve, la caja rebota y el
-  color da la vuelta justo en el largo del loop): la vuelta no se nota. La tasa principal de
-  cada capa se graba además con el **número de cada invitado** sobreimpreso, grande, arriba
-  a la izquierda (`--numeros 40` variantes, en `--codecs-numeros vp8,h264`); el invitado N manda
-  la variante N (si hay más invitados que variantes, se repiten); las tasas bajas, las que
-  se usan cuando la red no da, son comunes, sin número. Audio: Opus a 48 kbps en paquetes
-  de 20 ms, de una voz sintética (sílabas, frases, respiros) y paquetes de silencio.
-  El grabado no va en el paquete (pesa ~200 MB con los números en los dos codecs): se graba
-  en la primera corrida en modo grabado (o con `hinchada grabar`), unos minutos. Uno grabado
-  antes de 2026-11-02 (el número solo en VP8) se graba de nuevo solo, una vez, al ver que le
-  falta el número en H.264; uno de antes de 2026-11-03 (versión 2, sin la definición de cada
-  capa en el centro), también.
+  720p), en VP8 (libvpx) y H.264 (VideoToolbox, «constrained baseline» 42e01f; en Linux y
+  Windows solo VP8). Cada capa es un **loop sin cuadros clave adentro** de `--largo-grabado`
+  (4 s; múltiplo de 0,4 s) más las **entradas**: un clave cada `--clave-cada` (0,5 s) de fase,
+  aparte del loop (ver «El loop sin cuadros clave» abajo). La tasa principal de cada capa se
+  graba además con el **número de cada invitado** sobreimpreso, grande, arriba a la izquierda
+  (`--numeros 40` variantes, en `--codecs-numeros vp8,h264`); el invitado N manda la variante N
+  (si hay más invitados que variantes, se repiten); las tasas bajas, las que se usan cuando la
+  red no da, son comunes, sin número. Audio: Opus a 48 kbps en paquetes de 20 ms, de una voz
+  sintética (sílabas, frases, respiros) y de silencio, los dos del largo EXACTO del loop de
+  video. El grabado no va en el paquete (pesa ~200 MB con los números en los dos codecs): se
+  graba en la primera corrida en modo grabado (o con `hinchada grabar`), unos minutos. Uno de
+  otra versión (antes de 2026-11-06: la 3, con un clave por vuelta), o grabado con otro
+  `--rotulo-capa` o `--sincronia`, se graba de nuevo solo, una vez, al arrancar.
 
   Al publicar, el «codificador» de cada participante es de paso: libwebrtc le sigue pasando
   cuadros a su hora (cuadros vacíos, sin píxeles: nada se genera ni se escala) y por cada
-  capa que tiene prendida entrega el cuadro siguiente del archivo, con el tiempo RTP del
-  cuadro que entró, la marca de clave y el índice de simulcast; los bytes son los mismos en
-  memoria para todos. Obedece igual que el modo real: dynacast y `{type:"capas"}` apagan la
-  capa (libwebrtc deja de pasarle cuadros o le da bitrate cero); un pedido de cuadro clave
-  (PLI/FIR) o una capa que se prende salta al próximo cuadro clave del archivo de esa capa
-  (es el único caso en que se saltea contenido, hasta 2 s); si el control de congestión le
-  da menos de lo grabado, cambia a una tasa grabada más baja (y vuelve a subir) en el
-  próximo cuadro clave del loop, sin saltar. En la consola: «grabado: saltos a cuadro clave
+  capa que tiene prendida entrega el cuadro que sigue del loop, con el tiempo RTP del cuadro
+  que entró, la marca de clave y el índice de simulcast; los bytes son los mismos en memoria
+  para todos (en H.264 se manda una copia con el frame_num puesto: un byte). La fase del loop
+  la da el reloj de la máquina (el cuadro 0 sale en los múltiplos del largo del loop: todos
+  los invitados van en fase, y el audio también). Obedece igual que el modo real: dynacast y
+  `{type:"capas"}` apagan la capa (libwebrtc deja de pasarle cuadros o le da bitrate cero);
+  un pedido de cuadro clave (PLI/FIR) o una capa que se prende manda la **entrada de la fase
+  que corresponde** (sin saltear contenido: espera a lo sumo `--clave-cada`; mientras, la capa
+  que ya mandaba sigue con lo suyo); si el control de congestión le da menos de lo grabado,
+  cambia a una tasa grabada más baja (y vuelve a subir) en la próxima entrada, también sin
+  saltar. Si una capa se corre del reloj (cuadros que libwebrtc no le pasó) más de un cuadro,
+  se vuelve a poner en fase en la próxima entrada. En la consola: «grabado: claves de entrada
   N, cambios de tasa M; ritmo (desvío del período) p50/p95/máx» (cuánto se aparta el
   intervalo entre cuadros entregados de 33 ms a 30 cps o 67 ms a 15); en el informe
-  `saltosClave`, `cambiosTasa`, `ritmoP95MsMax`, `ritmoMaxMs`. Solo VP8 y H.264 (lo que se
-  ofrece en el SDP es lo grabado). En este modo se decodifica el 5 % de lo recibido por
-  defecto (para ver que el retorno llega bien; el resto se recibe y se cuenta sin decodificar).
+  `saltosClave` (las entradas mandadas), `cambiosTasa`, `ritmoP95MsMax`, `ritmoMaxMs`. Solo
+  VP8 y H.264 (lo que se ofrece en el SDP es lo grabado). En este modo se decodifica el 5 %
+  de lo recibido por defecto (para ver que el retorno llega bien; el resto se recibe y se
+  cuenta sin decodificar).
 - **Audio como voces** (todos los modos): el audio sintético es una voz con frases y respiros
   (`--voz no`: el tono continuo de antes) y cada participante habla a su ritmo (unos 3–7 s de
   cada 12–20 s, distinto en cada uno) y calla el resto (silencio digital; en los modos
@@ -300,6 +301,90 @@ al lado de codificar.
   `--prometheus http://servidor:6789/metrics`. Si no, en el servidor:
   `HINCHADA_CLAVE=… hinchada sonda --coordinador IP_DEL_PROBADOR:7890 --vigilar livekit-server`
   (con `--abierto` en el `correr` del probador, o con `coordinar`).
+
+
+## El loop sin cuadros clave (modo grabado)
+
+Antes cada loop de 4 s llevaba un cuadro clave en el cuadro 0: pesaba de 10 a 15 veces el
+cuadro promedio en H.264 (VideoToolbox), salía repartido por el pacer (~200 ms) y atrás llegaban
+3–4 cuadros juntos: el cubo se clavaba al arrancar del borde izquierdo en cada vuelta. Una
+cámara de verdad manda un clave al entrar y cuando se lo piden, nunca uno por vuelta. Ahora,
+con las ideas de los «ladrillos» que encajan sin salto (normalizar todo igual, sin B, horas
+desde 0, audio del largo exacto del video):
+
+- **El loop**: n = largo × fps cuadros, ninguno clave. El cuadro 0 es la **costura**: en H.264,
+  un P de un solo slice con todos los macrobloques salteados que copia el IDR de entrada,
+  guardado como **referencia de largo plazo** (10–11 bytes; copia exacta: vector cero y sin
+  filtro de bloques); en VP8, un P que solo mira el **golden** (el clave de entrada, que ningún
+  P toca). Los demás, P contra el anterior. Así el cuadro 1 de cada vuelta tiene la misma
+  referencia con que se codificó: **sin deriva**. Medido decodificando 5 vueltas seguidas
+  (`tools/verificar_grabado.py`): las vueltas 2..5 salen idénticas bit a bit en todas las capas
+  (H.264: también la 1.ª; VP8: la 1.ª, después del clave, difiere apenas, 34–51 dB, porque su
+  costura no es una copia exacta).
+- **Las entradas**: el clave de la fase 0 (con él se entra) y uno cada `--clave-cada` de fase
+  para los PLI/FIR y los cambios de tasa. Después de una entrada de otra fase, en la costura
+  siguiente va el clave de la fase 0 (la referencia de largo plazo / el golden no está).
+- **Calidad constante**: todo el loop con el mismo QP (H.264: `BaseFrameQP` de VideoToolbox, con
+  su control de tasa de baja latencia y sin LTR propio; VP8: cuantizador mínimo = máximo), el
+  que da la tasa de la capa (se busca al grabar). Con control de tasa, el clave de entrada sale
+  de otra calidad que los P y la costura (o el primer P) paga la diferencia en cada vuelta:
+  probado, 4–5 veces el promedio por vuelta. Lo que NO anduvo para acotar el clave con
+  VideoToolbox: `DataRateLimits` (no acota un cuadro solo), el QP mínimo (solo lo toma en el
+  primer cuadro de la sesión y lo deja puesto para los P: el loop a media tasa) y una tasa baja
+  para el primer cuadro (ata el QP de los P al del IDR).
+- **Lo medido** (720p30 1700 kbps; en veces el cuadro promedio): el mayor cuadro de la vuelta
+  2,2 (H.264) y 3,1 (VP8), antes 15 con el clave por vuelta; la costura 0 (H.264, 11 bytes) y
+  1,5 (VP8). Las entradas para PLI van acotadas a `--clave-max` (3) veces el cuadro promedio de
+  la tasa (H.264: cada una abre su sesión con el QP que la deja en el tope; VP8: subiendo el
+  cuantizador). La de la fase 0 va a la calidad del loop: 15,7 veces en H.264 720p (110 KB) y
+  6,8 en VP8; va solo al entrar y, después de un PLI, en la costura siguiente. Acotarla sin
+  pico por vuelta pediría una vuelta de entrada guardada aparte (el doble de memoria).
+- **H.264 normalizado** (`src/H264Lazo.hpp`): el SPS con 2 referencias, frame_num de 4 bits,
+  POC tipo 2 (el orden sale del frame_num), rango de TV (VideoToolbox marcaba rango completo con
+  datos 16..235) y sin reordenar; la cabecera de cada slice se vuelve a escribir en un orden
+  fijo y sin SEI. Al mandar, el frame_num va con un contador corrido desde el último IDR (un
+  byte que empieza con 111: nunca entra en un 00 00 0x, no toca la prevención de emulación).
+- **VP8**: ningún cuadro actualiza las probabilidades para los que siguen (`NO_UPD_ENTROPY`):
+  cada cuadro se lee igual venga de donde venga.
+- **El patrón**: todo avanza un número entero de píxeles por cuadro, siempre el mismo (también
+  del cuadro n−1 al 0); con n par el rebote es simétrico (sin cuadro repetido). Antes el
+  redondeo daba pasos de 19 y 20 px.
+- **Decodificadores**: probados el de ffmpeg (h264 y vp8), VideoToolbox (`-hwaccel
+  videotoolbox`) y libvpx: todos los cuadros, sin quejas, entrando por la fase 0 y por un PLI a
+  mitad del loop. `python3 -I tools/verificar_grabado.py grabado.hgr` lo repite (usa el ffmpeg
+  del sistema: es una herramienta de desarrollo, la hinchada no lo usa).
+
+## Sincronía: destello y pitido (`--sincronia si`)
+
+Para medir el desfase de labios (audio contra video) en el que recibe, sin nada por los
+parlantes: `hinchada grabar --sincronia si` (o `--modo grabado --sincronia si`, que lo graba
+solo si hace falta).
+
+- **Destello**: una marca abajo a la derecha, de 1/8 del ancho y 1/8 del alto
+  (`x = (ancho − ancho/8) & ~1`, `y = (alto − alto/8) & ~1`, `w = (ancho/8) & ~1`,
+  `h = (alto/8) & ~1`; en 720p, x 1120..1279, y 630..719), NEGRA (Y = 16) siempre y BLANCA
+  (Y = 235) en el cuadro 0 del loop, un solo cuadro, sin color (U = V = 128). Se detecta por
+  el brillo medio de esa caja después de decodificar (umbral en el medio, 128: medido 255 en
+  el cuadro 0 y ≤ 2 en los demás, en todas las capas). En una capa achicada por el receptor la
+  caja escala igual (la misma fracción del cuadro).
+- **Pitido**: 1 kHz, 40 ms (1920 muestras a 48 kHz), −6 dBFS de pico, con rampas de coseno de
+  2 ms, que empieza en la muestra 0 del loop de audio, adentro de un respiro de la voz
+  (también en el loop de silencio, si el invitado calla). Al grabar se decodifica y se corrige
+  el retardo de Opus: el pitido decodificado empieza en la muestra 0 (±2) del paquete 0.
+  Detección: filtro adaptado en cuadratura a 1 kHz con la envolvente del pitido (o energía en
+  la banda de 1 kHz en ventanas de 1 ms: el comienzo es donde sube); el respiro alrededor está
+  en silencio.
+- **El mismo instante**: los dos salen de la fase del loop según el reloj de la máquina (el
+  de libwebrtc, igual en todos los procesos): el cuadro de video capturado en t lleva la fase
+  round(t·fps) mod n, y el paquete de audio que sale en el bloque de 20 ms b trae el paquete
+  b − 1 del loop. El destello va en el cuadro capturado a ±½ cuadro de cada múltiplo del largo
+  del loop (±17 ms a 30 cps) y el pitido a ±10 ms (un paquete): del lado del que manda el
+  desfase queda en ±27 ms como mucho; lo que mida el receptor por encima de eso es el camino
+  (jitter buffers, sincronía del reproductor). Cada 4 s (el largo del loop) hay una medición.
+- **Del lado de BroadcastAppliance**: el desfase = (tiempo en que se muestra el cuadro con la
+  marca blanca) − (tiempo en que suena la muestra donde empieza el pitido), en el mismo reloj
+  de salida; o, más fino, con los tiempos de captura (RTP + RTCP SR) de ese cuadro y de ese
+  paquete. Todos los invitados destellan juntos (van en fase).
 
 ## Lo que se midió (una MacBook Pro con Apple Silicon, 8 núcleos, 32 GB)
 

@@ -20,7 +20,9 @@ using json = nlohmann::json;
 constexpr char kMagia[8] = {'H', 'I', 'N', 'C', 'H', 'G', 'R', 'B'};
 // 3 (2026-11-03): cada capa con su definición rotulada en el centro (RotuloCapa) y
 // «rotulo» en el índice. Un archivo de la 2 se graba de nuevo solo (Reproductor::abrir).
-constexpr std::uint32_t kVersion = 3;
+// 4 (2026-11-06): el loop sin cuadros clave adentro (costura + P) y las entradas aparte;
+// el audio del largo exacto del video; «sincronia» y «clave_max».
+constexpr std::uint32_t kVersion = 4;
 
 std::string mayusculas(std::string s) {
     for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
@@ -62,13 +64,17 @@ bool leerU32(std::ifstream& f, std::uint32_t& v) {
 
 } // namespace
 
-std::size_t PistaGrabada::proximaClave(std::size_t desde) const {
-    if (cuadros.empty()) return 0;
-    for (std::size_t i = 0; i < cuadros.size(); ++i) {
-        const std::size_t j = (desde + i) % cuadros.size();
-        if (cuadros[j].clave) return j;
-    }
-    return 0;
+int PistaGrabada::entradaEn(std::size_t fase) const {
+    if (entradaCada <= 0 || fase % static_cast<std::size_t>(entradaCada) != 0) return -1;
+    const std::size_t i = fase / static_cast<std::size_t>(entradaCada);
+    return i < entradas.size() ? static_cast<int>(i) : -1;
+}
+
+double PistaGrabada::promedioBytes() const {
+    if (cuadros.empty()) return 1;
+    double bytes = 0;
+    for (const auto& c : cuadros) bytes += c.largo;
+    return std::max(1.0, bytes / static_cast<double>(cuadros.size()));
 }
 
 double PistaGrabada::kbpsReales() const {
@@ -79,11 +85,13 @@ double PistaGrabada::kbpsReales() const {
 }
 
 bool Grabacion::guardar(const std::string& ruta, std::string& error) const {
-    json j = {{"clave_cada_s", claveCadaS}, {"largo_s", largoS}, {"numeros", numeros}, {"rotulo", rotulo}};
+    json j = {{"entrada_cada_s", entradaCadaS}, {"largo_s", largoS},   {"numeros", numeros},
+              {"rotulo", rotulo},             {"sincronia", sincronia}, {"clave_max", claveMax}};
     json ps = json::array();
     for (const auto& p : pistas)
         ps.push_back({{"codec", p.codec}, {"sdp", p.sdp}, {"ancho", p.ancho}, {"alto", p.alto}, {"fps", p.fps},
-                      {"kbps", p.kbps}, {"numero", p.numero}, {"cuadros", tabla(p.cuadros)}});
+                      {"kbps", p.kbps}, {"numero", p.numero}, {"cuadros", tabla(p.cuadros)},
+                      {"entradas", tabla(p.entradas)}, {"entrada_cada", p.entradaCada}, {"qp", p.qp}});
     j["pistas"] = ps;
     j["audio"] = {{"codec", "opus"}, {"ms", audioMs}, {"kbps", audioKbps}, {"paquetes", tabla(audio)}, {"silencio", tabla(silencio)}};
     const std::string indice = j.dump();
@@ -150,8 +158,10 @@ bool Grabacion::cargar(const std::string& ruta, std::string& error, bool soloInd
         return false;
     }
     try {
-        claveCadaS = j.value("clave_cada_s", 2.0);
-        largoS = j.value("largo_s", 10.0);
+        entradaCadaS = j.value("entrada_cada_s", 0.5);
+        largoS = j.value("largo_s", 4.0);
+        sincronia = j.value("sincronia", false);
+        claveMax = j.value("clave_max", 0.0);
         numeros = j.value("numeros", 0);
         rotulo = j.value("rotulo", false);
         pistas.clear();
@@ -164,8 +174,14 @@ bool Grabacion::cargar(const std::string& ruta, std::string& error, bool soloInd
             g.fps = p.at("fps").get<int>();
             g.kbps = p.at("kbps").get<int>();
             g.numero = p.value("numero", -1);
-            if (!leerTabla(p.at("cuadros"), largoDatos, g.cuadros) || g.cuadros.empty() || !g.cuadros.front().clave) {
-                error = ruta + ": la pista " + g.codec + " " + std::to_string(g.alto) + "p no empieza en un cuadro clave";
+            g.entradaCada = p.value("entrada_cada", 1);
+            g.qp = p.value("qp", -1);
+            bool claveEnElLoop = false;
+            if (leerTabla(p.at("cuadros"), largoDatos, g.cuadros))
+                for (const auto& c : g.cuadros) claveEnElLoop = claveEnElLoop || c.clave;
+            if (g.cuadros.empty() || claveEnElLoop || g.entradaCada <= 0 ||
+                !leerTabla(p.at("entradas"), largoDatos, g.entradas) || g.entradas.empty() || !g.entradas.front().clave) {
+                error = ruta + ": la pista " + g.codec + " " + std::to_string(g.alto) + "p no tiene su loop y sus entradas";
                 return false;
             }
             pistas.push_back(std::move(g));

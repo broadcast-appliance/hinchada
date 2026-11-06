@@ -247,7 +247,9 @@ bool aplicarPerfil(const json& j, Opciones& o, std::string& error) {
             else o.decodificar = std::clamp(std::atof(s.c_str()), 0.0, 100.0);
         } else if (k == "decodificar-audio") o.decodificarAudio = siNo(s, true);
         else if (k == "grabado") o.grabadoArchivo = s;
-        else if (k == "clave-cada") o.claveCadaS = leerDuracion(s);
+        else if (k == "clave-cada") o.entradaCadaS = leerDuracion(s);
+        else if (k == "clave-max") o.claveMax = std::max(0.0, std::atof(s.c_str()));
+        else if (k == "sincronia") o.sincronia = siNo(s, true);
         else if (k == "largo-grabado") o.largoGrabadoS = leerDuracion(s);
         else if (k == "codecs-grabar") {
             o.codecsGrabar.clear();
@@ -489,9 +491,18 @@ bool leerOpciones(int argc, char** argv, Opciones& o, std::string& error) {
     // En modo grabado lo que cuesta es decodificar: por defecto un poco, para ver que el
     // retorno llega bien (lo demás se recibe y se cuenta sin decodificar).
     if (o.decodificar < 0) o.decodificar = o.modo == "grabado" ? 5 : 100;
-    if (o.claveCadaS <= 0 || o.largoGrabadoS < o.claveCadaS) {
+    if (o.entradaCadaS <= 0 || o.largoGrabadoS < o.entradaCadaS) {
         error = "--clave-cada tiene que ser positivo y no más que --largo-grabado";
         return false;
+    }
+    // El loop: un número entero de cuadros a 15, 20 y 30 cps, PAR (el rebote del patrón
+    // sin cuadro repetido) y de paquetes de Opus de 20 ms: un múltiplo de 0,4 s.
+    {
+        const double k = o.largoGrabadoS / 0.4;
+        if (o.largoGrabadoS <= 0 || std::abs(k - std::round(k)) > 1e-6) {
+            error = "--largo-grabado tiene que ser un múltiplo de 0,4 s (4s, 4.8s, 6.4s…)";
+            return false;
+        }
     }
     if (!o.grabadoArchivo.empty()) {
         std::error_code ec;
@@ -545,6 +556,7 @@ json aJson(const Opciones& o) {
             {"hablan", o.hablan < 0 ? std::string("todos") : std::to_string(o.hablan)},
             {"voz", o.voz},
             {"rotulo-capa", o.rotuloCapa},
+            {"sincronia", o.sincronia},
             {"video-archivo", o.videoArchivo},
             {"audio-archivo", o.audioArchivo},
             {"prefijo", o.prefijo},
@@ -620,11 +632,17 @@ USO
   hinchada clave guardar --credencial NOMBRE   guarda el secreto de LiveKit (cifrado; lo lee de la entrada)
   hinchada clave borrar --credencial NOMBRE
   hinchada token --api-key K --sala S --nombre ID   imprime un token (para probar a mano)
-  hinchada grabar [--grabado ARCHIVO] [--clave-cada 4s] [--largo-grabado 4s] [--codecs-grabar vp8,h264]
-                  [--numeros 40] [--codecs-numeros vp8,h264] [--rotulo-capa si|no]
+  hinchada grabar [--grabado ARCHIVO] [--largo-grabado 4s] [--clave-cada 0.5s] [--clave-max 3]
+                  [--codecs-grabar vp8,h264] [--numeros 40] [--codecs-numeros vp8,h264]
+                  [--rotulo-capa si|no] [--sincronia si|no]
                                         codifica UNA VEZ las capas para --modo grabado (con el número
                                         de cada invitado sobreimpreso en la tasa principal de cada capa
-                                        y la definición de cada capa en el centro)
+                                        y la definición de cada capa en el centro). Cada capa es un loop
+                                        SIN cuadros clave adentro (una costura que encaja exacta) y,
+                                        aparte, claves de entrada cada --clave-cada de fase (para
+                                        entrar y para los PLI/FIR); --clave-max acota cada clave a N
+                                        cuadros promedio. --largo-grabado: múltiplo de 0,4 s; el audio
+                                        dura lo mismo. --sincronia si: destello y pitido por vuelta
 
 SERVIDOR
   --servidor livekit|gateway|integrantes   (livekit)
@@ -658,6 +676,10 @@ PARTICIPANTES
                                («720p», «360p», «180p») y abajo «1280x720 30fps»: en la grilla se ve qué
                                capa llega a cada celda (si). En --modo grabado va adentro del .hgr: si el
                                archivo se grabó de la otra forma, se graba de nuevo solo
+  --sincronia si|no            --modo grabado: una vez por vuelta del loop, la marca de abajo a la derecha
+                               se pone blanca un cuadro y suena un pitido de 1 kHz y 40 ms en el mismo
+                               instante (para medir el desfase de labios en el que recibe). Va adentro
+                               del .hgr: si se grabó de la otra forma, se graba de nuevo solo (no)
   --perfil archivo.json        todo lo anterior y grupos con proporciones (ver la documentación)
 
 INTEGRANTES (--servidor integrantes --url https://host:puerto --inseguro)
