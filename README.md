@@ -258,7 +258,8 @@ al lado de codificar.
   red no da, son comunes, sin número. Audio: Opus a 48 kbps en paquetes de 20 ms, de una voz
   sintética (sílabas, frases, respiros) y de silencio, los dos del largo EXACTO del loop de
   video. El grabado no va en el paquete (pesa ~200 MB con los números en los dos codecs): se
-  graba en la primera corrida en modo grabado (o con `hinchada grabar`), unos minutos. Uno de
+  graba en la primera corrida en modo grabado (o con `hinchada grabar`): ~6,5 min en esta Mac (las
+  variantes con número en paralelo; en un hilo eran 16,6). Uno de
   otra versión (antes de 2026-11-06: la 3, con un clave por vuelta), o grabado con otro
   `--rotulo-capa` o `--sincronia`, se graba de nuevo solo, una vez, al arrancar.
 

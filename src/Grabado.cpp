@@ -38,6 +38,7 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <thread>
 
 namespace hinchada {
 namespace {
@@ -521,6 +522,57 @@ bool contiene(const std::vector<std::string>& v, const std::string& x) {
 
 } // namespace
 
+namespace {
+
+/// Las variantes con número de una tasa (1..g.numeros), en paralelo: cada hilo graba en su
+/// propia Grabacion (sesiones de VideoToolbox y codificadores de libvpx independientes) y
+/// después se juntan en orden (los desplazamientos se corren). Antes, en un solo hilo, el
+/// grabado entero tardaba más de 20 minutos.
+bool grabarNumeros(const webrtc::SdpVideoFormat& f, const CapaAGrabar& capa, int kbps, int qp, Grabacion& g,
+                   std::string& error) {
+    const int n = g.numeros;
+    std::vector<Grabacion> partes(static_cast<std::size_t>(n));
+    std::vector<std::string> errores(static_cast<std::size_t>(n));
+    std::vector<char> bien(static_cast<std::size_t>(n), 0);
+    for (auto& p : partes) {
+        p.largoS = g.largoS;
+        p.entradaCadaS = g.entradaCadaS;
+        p.sincronia = g.sincronia;
+        p.rotulo = g.rotulo;
+        p.claveMax = g.claveMax;
+        p.numeros = g.numeros;
+    }
+    std::atomic<int> siguiente{0};
+    const int hilos = std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 1, n);
+    std::vector<std::thread> ts;
+    for (int h = 0; h < hilos; ++h)
+        ts.emplace_back([&] {
+            for (int i; (i = siguiente.fetch_add(1)) < n;) {
+                int qn = qp;
+                const auto k = static_cast<std::size_t>(i);
+                bien[k] = grabarPista(f, capa, kbps, i + 1, g.claveMax, qn, partes[k], errores[k]) ? 1 : 0;
+            }
+        });
+    for (auto& t : ts) t.join();
+    for (std::size_t k = 0; k < partes.size(); ++k) {
+        if (!bien[k]) {
+            error = errores[k];
+            return false;
+        }
+        const auto corrido = static_cast<std::uint32_t>(g.datos.size());
+        g.datos.insert(g.datos.end(), partes[k].datos.begin(), partes[k].datos.end());
+        for (auto& p : partes[k].pistas) {
+            for (auto& c : p.cuadros) c.desde += corrido;
+            for (auto& c : p.entradas) c.desde += corrido;
+            g.pistas.push_back(std::move(p));
+        }
+        std::vector<std::uint8_t>().swap(partes[k].datos);
+    }
+    return true;
+}
+
+} // namespace
+
 std::string rutaGrabado(const Opciones& o) {
     if (!o.grabadoArchivo.empty()) return o.grabadoArchivo;
     return (carpetaPrograma() / "grabado.hgr").string();
@@ -569,10 +621,7 @@ bool grabar(const Opciones& o, std::string& error) {
                 // La tasa principal de la capa, además, con el número de cada invitado.
                 if (conNumeros && static_cast<int>(t) < capa.conNumero) {
                     std::fflush(stdout);
-                    for (int numero = 1; numero <= g.numeros; ++numero) {
-                        int qn = qp;
-                        if (!grabarPista(*f, capa, kbps, numero, g.claveMax, qn, g, error)) return false;
-                    }
+                    if (!grabarNumeros(*f, capa, kbps, qp, g, error)) return false;
                     std::printf(" (+%d con número)", g.numeros);
                 }
                 std::printf("\n");

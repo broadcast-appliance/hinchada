@@ -5,7 +5,7 @@ mira que las vueltas del loop no deriven, que la costura no salte y dónde cae e
 Herramienta de desarrollo (usa el ffmpeg del sistema; la hinchada no lo usa nunca):
 
     python3 -I tools/verificar_grabado.py grabado.hgr [--vueltas 4] [--codec H264|VP8]
-            [--alto 720] [--fps 30] [--kbps 1700] [--salida carpeta]
+            [--alto 720] [--fps 30] [--kbps 1700] [--numero N] [--salida carpeta]
 
 Para cada pista elegida (por omisión, la tasa principal de cada capa, sin número) arma dos
 secuencias como las arma el reproductor (src/Grabado.cpp):
@@ -152,11 +152,12 @@ def main():
     ap.add_argument('--alto', type=int)
     ap.add_argument('--fps', type=int)
     ap.add_argument('--kbps', type=int)
+    ap.add_argument('--numero', type=int, default=-1, help='la variante con ese número (−1: las comunes)')
     ap.add_argument('--salida')
     a = ap.parse_args()
     indice, datos = leer_hgr(a.hgr)
     sinc = indice.get('sincronia', False)
-    pistas = [p for p in indice['pistas'] if p['numero'] < 0]
+    pistas = [p for p in indice['pistas'] if p['numero'] == a.numero]
     if a.codec:
         pistas = [p for p in pistas if p['codec'] == a.codec.upper()]
     if a.alto:
