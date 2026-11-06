@@ -29,6 +29,7 @@ if [ "$IMAGEN" = hinchada-compilar ] && ! docker image inspect hinchada-compilar
     docker build -q --platform linux/amd64 -t hinchada-compilar -f "$ROOT/tools/compilar.Dockerfile" "$ROOT/tools" >/dev/null
 fi
 git archive --format=tar HEAD > dist/.fuente.tar
+VERSION_GIT="$(git describe --always --dirty 2>/dev/null || echo sin-git)"
 docker run --rm --platform linux/amd64 \
     -v hinchada-windows:/trabajo -v "$ROOT/dist:/salida" ${CACHE_ARGS[@]+"${CACHE_ARGS[@]}"} \
     -v hinchada-ccache:/ccache -e CCACHE_DIR=/ccache -e CCACHE_MAXSIZE=10G \
@@ -41,7 +42,7 @@ docker run --rm --platform linux/amd64 \
         # Solo lo que cambió (por contenido): lo demás conserva su fecha y ninja no lo recompila.
         rsync -rc --delete --exclude=/extern --exclude=/build-windows --exclude=/dist /trabajo/fuente/ /trabajo/hinchada/
         cd /trabajo/hinchada
-        $ENTORNO make windows JOBS=${JOBS:-2}
+        $ENTORNO HINCHADA_VERSION=$VERSION_GIT make windows JOBS=${JOBS:-2}
         cp dist/hinchada-windows-x86_64.* /salida/
     "
 rm -f dist/.fuente.tar

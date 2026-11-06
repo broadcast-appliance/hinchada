@@ -28,6 +28,7 @@ if [ "$IMAGEN" = hinchada-compilar ] && ! docker image inspect hinchada-compilar
     docker build -q --platform linux/amd64 -t hinchada-compilar -f "$ROOT/tools/compilar.Dockerfile" "$ROOT/tools" >/dev/null
 fi
 git archive --format=tar HEAD > dist/.fuente.tar
+VERSION_GIT="$(git describe --always --dirty 2>/dev/null || echo sin-git)"
 docker run --rm --platform linux/amd64 \
     -v hinchada-linux:/trabajo -v "$ROOT/dist:/salida" ${CACHE_ARGS[@]+"${CACHE_ARGS[@]}"} \
     -v hinchada-ccache:/ccache -e CCACHE_DIR=/ccache -e CCACHE_MAXSIZE=10G \
@@ -41,7 +42,7 @@ docker run --rm --platform linux/amd64 \
         rsync -rc --delete --exclude=/extern --exclude=/build --exclude=/dist /trabajo/fuente/ /trabajo/hinchada/
         cd /trabajo/hinchada
         $CACHE_ENV make deps
-        CC=clang CXX=clang++ make pruebas paquete JOBS=${JOBS:-2}
+        CC=clang CXX=clang++ HINCHADA_VERSION=$VERSION_GIT make pruebas paquete JOBS=${JOBS:-2}
         cp dist/hinchada-linux-*.tar.gz /salida/
     "
 rm -f dist/.fuente.tar

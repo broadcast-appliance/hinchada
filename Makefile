@@ -152,7 +152,8 @@ compilar: configurar
 pruebas: compilar
 	ctest --test-dir "$(BUILD)" -j$(JOBS) --output-on-failure
 
-VERSION := $(shell git describe --always --dirty 2>/dev/null || echo sin-git)
+# En Docker no hay .git (se compila de un git archive): el script pasa HINCHADA_VERSION.
+VERSION := $(or $(HINCHADA_VERSION),$(shell git describe --always --dirty 2>/dev/null),sin-git)
 PAQUETE := hinchada-$(SO)-$(UNAME_M)
 paquete: compilar
 	rm -rf "dist/$(PAQUETE)" && mkdir -p "dist/$(PAQUETE)"
@@ -177,7 +178,9 @@ windows:
 	rm -rf dist/hinchada-windows-x86_64 && mkdir -p dist/hinchada-windows-x86_64
 	cmake --install build-windows --prefix dist/hinchada-windows-x86_64
 	@echo "$(VERSION)" > dist/hinchada-windows-x86_64/VERSION
-	cd dist && rm -f hinchada-windows-x86_64.zip && (command -v zip >/dev/null && zip -qr hinchada-windows-x86_64.zip hinchada-windows-x86_64 || tar czf hinchada-windows-x86_64.tar.gz hinchada-windows-x86_64)
+	@# El .tar.gz siempre (es el que toma broadcast-appliance: deps-hinchada); el .zip si hay zip.
+	cd dist && rm -f hinchada-windows-x86_64.zip hinchada-windows-x86_64.tar.gz && tar czf hinchada-windows-x86_64.tar.gz hinchada-windows-x86_64 && \
+	  { ! command -v zip >/dev/null || zip -qr hinchada-windows-x86_64.zip hinchada-windows-x86_64; }
 
 limpiar:
 	rm -rf "$(BUILD)" build-windows dist
