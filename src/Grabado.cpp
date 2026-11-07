@@ -702,6 +702,7 @@ class CodificadorGrabado : public webrtc::VideoEncoder {
                 c.pos = v.pos;
                 c.estuvoActiva = v.estuvoActiva;
                 c.ultimoUs = v.ultimoUs;
+                c.ultimoCuadro = v.ultimoCuadro;
                 c.largoValido = v.largoValido;
                 c.frameNum = v.frameNum;
                 c.pendiente = v.pendiente;
@@ -740,10 +741,19 @@ class CodificadorGrabado : public webrtc::VideoEncoder {
                 c.ultimoUs = -1;
                 continue;
             }
-            // El fps de la capa: de los cuadros que entran, los que le tocan.
-            c.credito = std::min(1.5, c.credito + static_cast<double>(c.fps) / fuenteFps_);
-            if (c.credito < 1.0 && !pideClave) continue;
-            c.credito = std::max(0.0, c.credito - 1.0);
+            // El fps de la capa: los cuadros de la capa van en SU grilla del reloj. Se manda el
+            // cuadro de la fuente en que cambia round(t·fps) (el más cercano a cada k/fps), y su
+            // contenido es la fase de ese k (faseDelReloj): el cuadro k de la capa sale en k/fps
+            // (± medio cuadro de la fuente) en TODOS los invitados. Antes se mandaba uno de cada
+            // tantos contados desde que la capa arrancó (un crédito): una capa de 15 sobre una
+            // fuente de 30 caía en los cuadros pares o en los impares según cada invitado, y la de
+            // los impares mandaba cada contenido 33 ms antes o después (o, con la fase redondeada
+            // del otro lado y la tolerancia de 1 cuadro, 66 ms tarde para siempre): un receptor
+            // que muestra por la hora de llegada/captura veía los destellos 66 ms corridos.
+            if (pideClave) c.pendiente = true;
+            const std::int64_t cuadroCapa = (tUs * c.fps + 500000) / 1000000;
+            if (cuadroCapa == c.ultimoCuadro) continue;
+            c.ultimoCuadro = cuadroCapa;
             elegirTasa(i, c, ahoraMs);
             // Lo que hay que mandar: la tasa elegida, con el número del invitado si se grabó.
             const PistaGrabada* objetivo = conNumero(c.comun);
@@ -754,22 +764,20 @@ class CodificadorGrabado : public webrtc::VideoEncoder {
             const std::size_t fase = faseDelReloj(tUs, objetivo->fps, n);
             if (pideClave || !c.estuvoActiva) c.pendiente = true;
             if (c.estuvoActiva && n == c.pista->cuadros.size()) {
-                // Corrido del reloj (cuadros que libwebrtc no le pasó, una fuente atrasada):
-                // se vuelve a poner en fase en la próxima entrada.
+                // Corrido del reloj (cuadros que libwebrtc no le pasó, una fuente atrasada): se
+                // vuelve a poner en fase en la próxima entrada. Con la capa en su grilla, un
+                // cuadro corrido ya es un corrimiento (antes se toleraba uno: 66 ms en 15 cps).
                 std::int64_t d = static_cast<std::int64_t>(c.pos) - static_cast<std::int64_t>(fase);
                 const std::int64_t nn = static_cast<std::int64_t>(n);
                 d = ((d % nn) + nn + nn / 2) % nn - nn / 2;
-                if (std::abs(d) >= 2 && objetivo->fps <= fuenteFps_) c.pendiente = true;
+                if (d != 0 && objetivo->fps <= fuenteFps_) c.pendiente = true;
             }
             if (c.pendiente || objetivo != c.pista) {
-                // Una entrada: la de esta fase del reloj o la del cuadro anterior (las capas
-                // a menos cps que la fuente caen corridas medio cuadro).
-                std::size_t faseE = fase;
-                int e = objetivo->entradaEn(fase);
-                if (e < 0) {
-                    faseE = (fase + n - 1) % n;
-                    e = objetivo->entradaEn(faseE);
-                }
+                // Una entrada: la de ESTA fase del reloj (la capa va en su grilla: pasa por
+                // todas). Antes también la del cuadro anterior, que dejaba el contenido un
+                // cuadro atrás de su hora.
+                const std::size_t faseE = fase;
+                const int e = objetivo->entradaEn(fase);
                 if (e >= 0) {
                     c.pista = objetivo;
                     c.pos = faseE;
@@ -822,7 +830,7 @@ class CodificadorGrabado : public webrtc::VideoEncoder {
         int asignadoKbps = -1; ///< −1: todavía no hubo SetRates
         double promedioKbps = -1;
         bool activaCodec = true, estuvoActiva = false;
-        double credito = 1.0;
+        std::int64_t ultimoCuadro = -1; ///< el último cuadro de su grilla (round(t·fps)) que mandó
         const PistaGrabada* comun = nullptr; ///< la tasa elegida (sin número)
         const PistaGrabada* pista = nullptr; ///< la que se está mandando
         std::vector<const PistaGrabada*> tasas;
