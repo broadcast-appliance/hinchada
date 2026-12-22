@@ -177,5 +177,5 @@ endif()
 
 # --- Paquete (make paquete): el binario, cacert.pem, perfiles y el README ------------
 install(TARGETS hinchada RUNTIME DESTINATION .)
-install(FILES "${EXTERN}/cacert/cacert.pem" README.md DESTINATION .)
+install(FILES "${EXTERN}/cacert/cacert.pem" README.md LICENSE DESTINATION .)
 install(DIRECTORY perfiles/ DESTINATION perfiles)

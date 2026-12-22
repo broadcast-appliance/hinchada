@@ -435,3 +435,9 @@ outbound-rtp e inbound-rtp, con su `mimeType` y `sdpFmtpLine`), en etiquetas cor
   en `credenciales/` al lado del programa (o `--credenciales DIR`); la clave del almacén es
   un archivo al lado (0600) o sale de la frase de `HINCHADA_FRASE` (que no se guarda).
 - No se imprime nunca; el informe dice de dónde salió, no cuál es.
+
+## Licencia
+
+GPL-3.0 ([`LICENSE`](LICENSE)); el titular es **Jorge Ortega**. Lo de terceros conserva la suya:
+libwebrtc (BSD-3-Clause), mbedTLS (Apache-2.0), nlohmann/json (MIT) y los certificados de Mozilla
+(MPL-2.0).
